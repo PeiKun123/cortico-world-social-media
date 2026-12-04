@@ -61,6 +61,7 @@ export class Conversation {
     adapter: Pick<SocialPlatform, 'video' | 'comments'>,
     signal?: AbortSignal,
     choice?: { mode?: string; evidence?: string },
+    inboxId?: string,
   ) {
     const budget = AbortSignal.timeout(platform !== 'bilibili' ? 20000 : 12000),
       combined = signal ? AbortSignal.any([signal, budget]) : budget;
@@ -100,6 +101,7 @@ export class Conversation {
       .map((r) => r.text.slice(0, 220));
     const brief: ConversationBrief = {
       id: randomUUID(),
+      ...(inboxId ? { inboxId } : {}),
       platform,
       accountId,
       target,

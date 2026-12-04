@@ -4,7 +4,7 @@ import { chromium, type BrowserContext, type Page, type Request, type Response }
 import { findBrowserExecutable } from './bilibili-browser.ts';
 
 import { PlatformError, type Account, type CommentTarget, type PublicComment, type SendReceipt, type SocialPlatform, type Video } from '../platform.ts';
-import { POST_ORIGINS, PUBLIC_POST_NAMES, PUBLIC_POST_TYPES, profileId, profileUrl, tiebaForumUrl, type PublicPostPlatform } from '../public-post-policy.ts';
+import { POST_ORIGINS, PUBLIC_POST_NAMES, PUBLIC_POST_TYPES, profileId, profileUrl, tiebaFloorUrl, tiebaForumUrl, type PublicPostPlatform } from '../public-post-policy.ts';
 export { isPublicPostPlatform, PUBLIC_POST_NAMES, type PublicPostPlatform } from '../public-post-policy.ts';
 
 interface PublicPageOptions {
@@ -196,16 +196,31 @@ export class PublicPostBrowser {
     }
   }
 
+  withPostDetail<T>(platform: PublicPostPlatform, url: URL, signal: AbortSignal, read: (page: Page) => Promise<T>, media = false) {
+    return this.withPublicPage(platform, signal, async page => {
+      const open = () => page.goto(url.href, { waitUntil: 'domcontentloaded', timeout: 16000 });
+      let response = await open();
+      if (platform === 'tieba' && response?.status() === 500 && page.url() === url.href) {
+        // Only the original read-only document may be reopened, never a send or challenge.
+        await verifyPublicPage(page, undefined, url);
+        await checkAccessNotice(page);
+        await delay(750, undefined, { signal });
+        response = await open();
+      }
+      await verifyPublicPage(page, response?.status(), url);
+      signal.throwIfAborted();
+      return read(page);
+    }, { media });
+  }
+
   async read(platform: PublicPostPlatform, input: string, signal: AbortSignal, latestReplies = false) {
     const url = publicPostUrl(platform, input);
-    return this.withPublicPage(platform, signal, async page => {
-      const response = await page.goto(url.href, { waitUntil: 'domcontentloaded', timeout: 18000 });
-      await verifyPublicPage(page, response?.status(), url);
+    return this.withPostDetail(platform, url, signal, async page => {
       const ui = POST_UI[platform];
       const postSelector = ui.content;
       await page.locator(postSelector).first().waitFor({ state: 'visible', timeout: 8000 }).catch(() => {});
       signal.throwIfAborted();
-      await verifyPublicPage(page, response?.status(), url);
+      await verifyPublicPage(page, undefined, url);
       const title = (await page.locator(ui.title)
         .first().textContent({ timeout: 1500 }).catch(() => ''))?.trim().slice(0, 160) || (await page.title()).slice(0, 160);
       const texts = await page.locator(postSelector).filter({ visible: true }).evaluateAll(nodes =>
@@ -222,7 +237,9 @@ export class PublicPostBrowser {
         await (platform === 'tieba' ? modernTieba : page.locator('.comments-container .comment-item .content'))
           .filter({ visible: true }).evaluateAll(nodes =>
             nodes.slice(0, 8).map(node => (node as HTMLElement).innerText.trim().slice(0, 500)));
-      return { title, text: texts[0] || '此帖没有额外的正文文字。', comments: comments.filter(Boolean), url: url.origin + url.pathname,
+      const imageCount = platform === 'tieba' && !texts[0] ? await page.locator(ui.media).count() : 0;
+      const text = texts[0] || (imageCount ? `首楼有 ${imageCount} 张图片，未读到额外文字。` : '此帖没有额外的正文文字。');
+      return { title, text, comments: comments.filter(Boolean), url: url.origin + url.pathname,
         detail: comments.some(Boolean)
           ? newest ? '按官网倒序读取最新楼层。' : '读取首屏公开内容；未加载隐藏或更多回复。'
           : '当前公开页面未展示可读评论。', latestReplies: newest, externalContent: true };
@@ -776,7 +793,7 @@ export class PublicPostAdapter implements SocialPlatform {
   async video(input: string, part: number, signal?: AbortSignal) {
     if (part !== 1) throw new PlatformError('帖子仅支持当前作品，无分集。');
     const id = input.includes('://') ? this.paths.remember(input).id : publicPostId(this.id, input);
-    return this.run(this.paths.get(id), signal, page => this.readPost(page, id), { media: true });
+    return this.browser.withPostDetail(this.id, this.paths.get(id), defaultSignal(signal), page => this.readPost(page, id), true);
   }
 
   async subtitles() {
@@ -910,11 +927,19 @@ export class PublicPostAdapter implements SocialPlatform {
     return { items, nextCursor: known.length > start + 6 ? batch.at(-1) : undefined };
   }
 
+  private commentPage(target: CommentTarget) {
+    if (this.id === 'tieba' && target.root !== '0') {
+      const url = tiebaFloorUrl(target.oid, target.root);
+      if (url) return url;
+    }
+    return this.paths.get(target.oid);
+  }
+
   async comments(value: CommentTarget, index: number, signal?: AbortSignal, cursor?: string, latestReplies = false) {
     const target = this.normalizeTarget(value);
     if (index !== 1 && !(this.id === 'xiaohongshu' && target.root === '0' && cursor))
       throw new PlatformError('请使用上一页提供的评论续读位置。');
-    return this.run(this.paths.get(target.oid), signal, async page => {
+    return this.run(this.commentPage(target), signal, async page => {
       await page.locator(this.ui.comments).first().waitFor({ timeout: 5000 }).catch(() => {});
       const newest = latestReplies && this.id === 'tieba' && target.root === '0' && await newestTiebaComments(page, target.oid);
       const result = this.id === 'xiaohongshu'
@@ -928,7 +953,7 @@ export class PublicPostAdapter implements SocialPlatform {
   async commentImages(raw: CommentTarget, limit: number, signal?: AbortSignal) {
     const target = this.normalizeTarget(raw);
     if (target.parent === '0') throw new PlatformError('只取指定评论楼层里的配图。');
-    return this.run(this.paths.get(target.oid), signal, async page => {
+    return this.run(this.commentPage(target), signal, async page => {
       const visible = page.locator(this.ui.comments).filter({ visible: true });
       await visible.first().waitFor({ timeout: 4000 }).catch(() => {});
       if (this.id === 'xiaohongshu') {
@@ -978,7 +1003,7 @@ export class PublicPostAdapter implements SocialPlatform {
   }
 
   async gallery(video: Video, indices: number[], signal?: AbortSignal) {
-    return this.run(this.paths.get(video.id), signal, async page => {
+    return this.browser.withPostDetail(this.id, this.paths.get(video.id), defaultSignal(signal), async page => {
       const carousel = page.locator('.note-container .media-container')
         .filter({ has: page.locator('.swiper-slide[data-index]') });
       if (this.id === 'xiaohongshu' && (video.imageCount ?? 1) > 1) {
@@ -1003,6 +1028,16 @@ export class PublicPostAdapter implements SocialPlatform {
             await image.waitFor({ state: 'visible', timeout: 1500 }).catch(() => {});
           }
         }
+        if (this.id === 'tieba') {
+          // The site stretches a 1×1 GIF across the final image box during lazy loading.
+          const ready = await page.waitForFunction(({ selector, index }) => {
+            const img = document.querySelectorAll<HTMLImageElement>(selector)[index];
+            const lazy = img?.getAttribute('lazy');
+            return img && img.complete && img.naturalWidth > 1 && img.naturalHeight > 1 &&
+              (!lazy || lazy === 'loaded');
+          }, { selector: this.ui.media, index: number - 1 }, { timeout: 5000 }).then(() => true, () => false);
+          if (!ready) continue;
+        }
         if (!await image.isVisible() || !await image.evaluate(el => {
           const img = el as HTMLImageElement;
           const box = img.getBoundingClientRect();
@@ -1014,7 +1049,7 @@ export class PublicPostAdapter implements SocialPlatform {
       }
       if (!frames.length) throw new PlatformError('当前图文页面未交付可核实的可见图片。');
       return frames;
-    }, { media: true });
+    }, true);
   }
 
   private async xiaohongshuGallery(
@@ -1122,6 +1157,8 @@ export class PublicPostAdapter implements SocialPlatform {
   private async tiebaReplyRow(page: Page, id: string) {
     const modern = page.locator('.pb-comment-item[data-id="' + id + '"]').filter({ visible: true });
     await page.locator(this.ui.comments).first().waitFor({ state: 'attached', timeout: 6000 }).catch(() => {});
+    if (await page.locator('.pb-comment-item[data-id]').count())
+      await modern.first().waitFor({ state: 'visible', timeout: 2500 }).catch(() => {});
     if (await modern.count() === 1) return modern;
     const rows = page.locator(this.ui.comments).filter({ visible: true });
     const fields = await rows.evaluateAll((nodes, targetId) => nodes.slice(0, 30).flatMap(row => {
@@ -1196,7 +1233,7 @@ export class PublicPostAdapter implements SocialPlatform {
     let responseIssue = '';
     const matches = (request: Request) => exactReplyRequest(this.id, request, reply, text);
     try {
-      const note = this.paths.get(reply.oid);
+      const note = this.commentPage(reply);
       const owner = this.id === 'xiaohongshu' && verifiedWorkOwner && (standalone || !note.search)
         ? profileUrl(this.id, verifiedWorkOwner) : undefined;
       return await this.run(owner ?? note, signal, async page => {

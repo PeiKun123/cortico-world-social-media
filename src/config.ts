@@ -620,9 +620,9 @@ export const SOCIALMEDIA_CONFIG_GROUP: ConfigGroup = {
       },
       'worlds.socialmedia.focus.allowMentions': {
         type: 'boolean',
-        title: '允许主动 @ B站特别关注（接口实验）',
+        title: '允许主动 @ B站特别关注（实验）',
         description:
-          '默认关闭；仅在Bot明确选择时@本地已绑定的主人，视频评论须显式选择接口；纯文字动态使用官网原生@选择器。普通网页评论不自动改走接口，也不会每条都@。',
+          '默认关闭；仅在Bot明确选择时@本地已绑定的主人，网页评论和纯文字动态使用官网原生@，无法核对就停止，不切换发送方式。评论与动态共用主动@额度。',
         'x-hot': true,
       },
       'worlds.socialmedia.focus.maxDailyMentions': {
@@ -644,7 +644,7 @@ export const SOCIALMEDIA_CONFIG_GROUP: ConfigGroup = {
         enum: ['browser', 'api'],
         title: '评论发送方式',
         description:
-          'browser 使用官网评论框；api 是可选的接口实验路径，支持显式@本地特别关注。接口发评并非必然仅自己可见，但两种方式的受理都不保证公开；失败不自动切换或重发。',
+          'browser 使用官网评论框；api 是可选的接口实验路径。两者均可尝试主动@已绑定的特别关注。接口发评并非必然仅自己可见，但两种方式的受理都不保证公开；失败不自动切换或重发。',
         'x-hot': true,
       },
       'worlds.socialmedia.browser.background': {

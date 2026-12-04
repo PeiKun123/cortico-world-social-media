@@ -3,6 +3,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { chromium, type Browser, type Page } from 'playwright-core';
 import { findBrowserExecutable } from '../src/platforms/bilibili-browser.ts';
+const ui = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).cortico;
 describe.skipIf(!findBrowserExecutable())('timeline in a real browser', () => {
   let browser: Browser;
   beforeAll(async () => {
@@ -56,12 +57,12 @@ describe.skipIf(!findBrowserExecutable())('timeline in a real browser', () => {
       if (path === '/webui.js')
         return route.fulfill({
           contentType: 'application/javascript',
-          body: readFileSync(new URL('../dist/webui-surf-tieba-latest.js', import.meta.url), 'utf8'),
+          body: readFileSync(new URL('../' + ui.webUiClient, import.meta.url), 'utf8'),
         });
       if (path === '/style.css')
         return route.fulfill({
           contentType: 'text/css',
-          body: readFileSync(new URL('../dist/webui-surf-tieba-latest.css', import.meta.url), 'utf8'),
+          body: readFileSync(new URL('../' + ui.webUiStyle, import.meta.url), 'utf8'),
         });
       return route.fulfill({
         contentType: 'text/html',
@@ -70,7 +71,7 @@ describe.skipIf(!findBrowserExecutable())('timeline in a real browser', () => {
           JSON.stringify(data) +
           ';window.calls=[];window.refreshers=[];' +
           (settings ? 'mountSettings' : 'mount') +
-          '({root:document.getElementById("root"),signal:new AbortController().signal,invoke:async(method,args)=>{window.calls.push(method);if(method==="settings")window.savedSettings=args[0];if(method==="expressionList"){const rows=window.testState.practiceRows??[];const p=args[1]??1;return{settings:window.testState.config.experiments??{},samples:[],practicePage:p,practicePages:Math.max(1,Math.ceil(rows.length/3)),practiceTotal:rows.length,practices:rows.slice((p-1)*3,p*3),handbook:[]};}if(method==="expressionTiebaLatest")return{forum:args[1],items:[{title:"吧内正帖",url:"https://tieba.baidu.com/p/104",replies:3}]};if(method==="expressionReadPost")return{title:"吧内正帖",url:args[1],text:"正帖正文",comments:["最新一条"],latestReplies:true,detail:""};if(method==="clearMediaCache")return{removed:1};if(method==="history")return{items:[{...window.testState.outbox[0],id:"archived-old",text:"归档里的原话",target:{oid:"11",type:1,root:"0",parent:"0"}}]};return structuredClone(window.testState)},setConfig:async()=>"",interval:fn=>{window.refreshers.push(fn);return{dispose(){}}}});</script></body></html>',
+          '({root:document.getElementById("root"),signal:new AbortController().signal,invoke:async(method,args)=>{window.calls.push(method);if(method==="biliFeedCheck")return{id:"BV1234567890",detail:"首页推荐已读通"};if(method==="biliSuggestionsCheck")return window.suggestions(args[0]);if(method==="settings")window.savedSettings=args[0];if(method==="expressionList"){const rows=window.testState.practiceRows??[];const p=args[1]??1;return{settings:window.testState.config.experiments??{},samples:[],practicePage:p,practicePages:Math.max(1,Math.ceil(rows.length/3)),practiceTotal:rows.length,practices:rows.slice((p-1)*3,p*3),handbook:[]};}if(method==="expressionTiebaLatest")return{forum:args[1],items:[{title:"吧内正帖",url:"https://tieba.baidu.com/p/104",replies:3}]};if(method==="expressionReadPost")return{title:"吧内正帖",url:args[1],text:"正帖正文",comments:["最新一条"],latestReplies:true,detail:""};if(method==="clearMediaCache")return{removed:1};if(method==="history")return{items:[{...window.testState.outbox[0],id:"archived-old",text:"归档里的原话",target:{oid:"11",type:1,root:"0",parent:"0"}}]};return structuredClone(window.testState)},setConfig:async()=>"",interval:fn=>{window.refreshers.push(fn);return{dispose(){}}}});</script></body></html>',
       });
     });
     await page.goto('http://socialmedia.test/');
@@ -78,6 +79,29 @@ describe.skipIf(!findBrowserExecutable())('timeline in a real browser', () => {
     else await page.locator('.sm-video').first().waitFor();
     return page;
   }
+  it.each([false, true])('aligns capped Cortico panels on wide screens (settings=%s)', async settings => {
+    const page = await fixture(1920, settings);
+    try {
+      // Cortico constrains direct children of the full-width World workspace.
+      await page.addStyleTag({ content: '.socialmedia-desk { max-width:none } .socialmedia-desk > * { width:100%; max-width:1040px; margin-inline:auto }' });
+      const boxes = await page.evaluate((settings) => {
+        const selectors = settings
+          ? ['.sm-tv-heading', '.sm-settings', '.sm-experiments', '.sm-feedback']
+          : ['.sm-tv-heading', '.sm-pulse', '.sm-record-layout', '.sm-alert'];
+        return selectors.map(selector => {
+          const node = document.querySelector<HTMLElement>(selector)!;
+          node.hidden = false;
+          const { left, right } = node.getBoundingClientRect();
+          return [left, right];
+        });
+      }, settings);
+      expect(boxes[0][0]).toBeGreaterThan(300);
+      for (const edges of boxes.slice(1)) expect(edges).toEqual(boxes[0]);
+    } finally {
+      await page.close();
+    }
+  });
+
   it.each([false, true])('keeps the current idle time visible in the title on a narrow screen (settings=%s)', async settings => {
     const page = await fixture(390, settings);
     try {
@@ -101,6 +125,74 @@ describe.skipIf(!findBrowserExecutable())('timeline in a real browser', () => {
       await clock.filter({ hasText: '忙碌中' }).waitFor();
     } finally { await page.close(); }
   });
+  it('previews related videos and a collection on demand and follows a choice without posting', async () => {
+    const page = await fixture(420, true);
+    try {
+      await page.evaluate(() => {
+        const w = window as any;
+        w.suggestions = (fromVideo: string) => fromVideo === 'BV1234567890'
+          ? new Promise(resolve => { w.finishPreview = () => resolve({
+              fromVideo,
+              related: [{ id: 'BV1234567891', title: '相邻视频', author: '作者甲', duration: '03:00' }],
+              collection: [{ id: 'BV1234567892', title: '合集下一集' }],
+            }); })
+          : { fromVideo, related: [], collection: [] };
+      });
+      const input = page.getByRole('textbox', { name: '推荐来源视频' });
+      expect(await input.isVisible()).toBe(false);
+      await page.getByRole('button', { name: '看看下一条推荐' }).click();
+      await page.getByText('相关推荐与合集', { exact: true }).click();
+      expect(await input.inputValue()).toBe('BV1234567890');
+      await input.press('Enter');
+      expect(await input.isDisabled()).toBe(true);
+      await page.evaluate(() => (window as any).finishPreview());
+      await page.getByRole('button', { name: /相邻视频.*作者甲/ }).waitFor();
+      await page.getByRole('button', { name: '合集下一集' }).click();
+      await page.getByText(/这次没有读到可继续浏览的视频/).waitFor();
+      expect(await input.inputValue()).toBe('BV1234567892');
+      expect(await page.evaluate(() => (window as any).calls.filter((m: string) =>
+        ['biliSuggestionsCheck', 'commentOperation', 'publish'].includes(m)))).toEqual([
+        'biliSuggestionsCheck', 'biliSuggestionsCheck',
+      ]);
+    } finally { await page.close(); }
+  });
+
+  it('keeps platform activity and mention history in sync with cards, filters and reset', async () => {
+    const page = await fixture(420);
+    try {
+      await page.evaluate(() => {
+        const w = window as any;
+        w.testState.platforms = ['bilibili', 'douyin'].map(id => ({ id, enabled: true, posting: true }));
+        w.testState.config.focus.allowMentions = true;
+        w.testState.biliMentions = {
+          usedToday: 1, limit: 3,
+          recent: [{ at: '2026-01-01T10:00:00Z', kind: 'dynamic', status: 'sent', name: '主人',
+            text: '值得分享的内容', url: 'https://t.bilibili.com/123' }],
+        };
+        w.refreshers.forEach((fn: () => void) => fn());
+      });
+      const side = page.locator('.sm-activity');
+      const bili = side.getByRole('region', { name: '哔哩哔哩关注与动态' });
+      const douyin = side.getByRole('region', { name: '抖音关注与动态' });
+      await bili.getByText(/主动 @ 主人.*今日 1 \/ 3 次/).click();
+      await bili.getByText('@主人 值得分享的内容').waitFor();
+      expect(await bili.getByRole('link', { name: '打开原文' }).getAttribute('href')).toBe('https://t.bilibili.com/123');
+      expect(await douyin.isVisible()).toBe(true);
+      await page.locator('.sm-routes [data-platform=douyin]').click();
+      expect(await bili.isVisible()).toBe(false);
+      expect(await douyin.isVisible()).toBe(true);
+      await page.getByLabel('筛选平台').selectOption('tieba');
+      expect(await douyin.isVisible()).toBe(false);
+      expect(await side.getByText('平台未启用，暂无关注记录。', { exact: true }).filter({visible:true}).isVisible()).toBe(true);
+      expect(await side.locator('.sm-capabilities').isVisible()).toBe(true);
+      await page.getByRole('button', { name: '重置筛选' }).click();
+      await page.evaluate(() => (window as any).refreshers.forEach((fn: () => void) => fn()));
+      await bili.getByText('@主人 值得分享的内容').waitFor();
+      expect(await douyin.isVisible()).toBe(true);
+      expect(await side.evaluate(n => n.scrollWidth <= n.clientWidth)).toBe(true);
+    } finally { await page.close(); }
+  });
+
   it('opens a saved Tieba forum and previews a latest reply through the settings page', async () => {
     const page = await fixture(760, true);
     try {

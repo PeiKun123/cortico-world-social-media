@@ -412,6 +412,17 @@ export class SocialStore {
   inbox() {
     return structuredClone(this.state.inbox);
   }
+  mentionAttempts(accountId: string) {
+    if (!accountId) return [];
+    return [
+      ...this.state.outbox.flatMap(r => r.platform === 'bilibili' && r.accountId === accountId && r.mention
+        ? [{ at: r.createdAt, kind: 'comment' as const, status: r.status, name: r.mention.name, text: r.text, url: r.resourceUrl }]
+        : []),
+      ...(this.state.dynamicPosts ?? []).flatMap(r => r.accountId === accountId && r.mention && r.attemptedAt
+        ? [{ at: r.attemptedAt, kind: 'dynamic' as const, status: r.status, name: r.mention.name, text: r.text, url: r.url }]
+        : []),
+    ];
+  }
   outbox() {
     return structuredClone(this.state.outbox);
   }
@@ -455,7 +466,7 @@ export class SocialStore {
       outbox: structuredClone([...outbox.values()].sort((a, b) => b.createdAt.localeCompare(a.createdAt))),
     };
   }
-  timelineRecords(compact: boolean) {
+  timelineRecords(compact: boolean, lazy = false) {
     const targetKey = ({ type, oid, parent }: CommentTarget) => JSON.stringify([type, oid, parent]);
     const referenced = new Set<string>();
     const works = new Set<string>();
@@ -474,13 +485,14 @@ export class SocialStore {
       const { video, parent, judgment, ...note } = preparation;
       return {
         ...shown,
+        ...(lazy ? { deferredPreparation: true } : {}),
         preparation: {
-          ...note,
+          ...(lazy ? { purpose: '', advice: [] } : note),
           parent: parent && { id: parent.id, target: parent.target, author: parent.author, text: parent.text },
-          judgment: judgment && { reason: judgment.reason },
+          judgment: !lazy && judgment ? { reason: judgment.reason } : undefined,
           video: video && {
             id: video.id, aid: video.aid, title: video.title, url: video.url, author: video.author,
-            updatedAt: video.updatedAt, observation: video.observation,
+            updatedAt: video.updatedAt, observation: lazy ? undefined : video.observation,
           },
         },
       };

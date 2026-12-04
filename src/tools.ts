@@ -118,7 +118,7 @@ export const SOCIALMEDIA_TOOL_DECLS: ReadonlyArray<Omit<ToolDef, 'handler'>> = [
   ),
   make(
     'socialmedia_prepare',
-    'Prepare a PUBLIC reply before publishing: provide a short communication purpose (not private reasoning) and a proposed draft. Returns the exact comment context, known viewing evidence, recent public wording, and gentle friendly/cute voice advice. Does not send, call another model or touch private memory. Read the brief, decide whether to revise or skip, then pass briefId to publish. action=get retrieves a saved brief after handoff.',
+    'Prepare a PUBLIC reply before publishing: provide a short communication purpose (not private reasoning) and a proposed draft. Returns the exact comment context, known viewing evidence and draft-specific advice. Does not send, call another model or touch private memory. Read the brief, decide whether to revise or skip, then pass briefId to publish. action=get retrieves the full brief including recent wording and style guidance.',
     ['read', 'write'],
     {
       platform,
@@ -131,7 +131,7 @@ export const SOCIALMEDIA_TOOL_DECLS: ReadonlyArray<Omit<ToolDef, 'handler'>> = [
       mentionFocus: {
         type: 'boolean',
         description:
-          'Explicitly @ only the locally bound Bilibili focus owner. Requires local allowMentions and API transport; the prepared brief binds the verified UID. Default false. Typed @text alone is not a verified mention.',
+          'Explicitly @ only the locally bound Bilibili focus owner. Requires local allowMentions and available shared daily quota. Browser comments use the native picker and verify the exact UID before submission; the prepared brief binds the verified UID. Default false. Typed @text alone is not a verified mention.',
       },
       draft: { type: 'string', maxLength: 1000 },
       judgment: {
@@ -166,9 +166,9 @@ export const SOCIALMEDIA_TOOL_DECLS: ReadonlyArray<Omit<ToolDef, 'handler'>> = [
   ),
   make(
     'socialmedia_feed',
-    'Read the next work from the supported platform recommendation page. For Tieba, pass forum (for example 弱智吧 or its full official homepage URL) to browse the official Latest tab for that exact forum. In a roaming round that already has a configured Tieba forum, the round uses its own forum. Only metadata is returned: use watch for sampled images and comments for discussion. For autonomous browsing always pass roamId; skip uninteresting videos within the same bounded round. Does not post or promise full viewing.',
+    'Read the next recommendation, including Bilibili homepage and Douyin. Prefer this for casual browsing. For Bilibili, optionally pass fromVideo (BV id or video URL) to list related videos and later collection episodes instead. Choose an id for video/watch using the same roamId. Omit fromVideo to return home. Call again for the next item within budget; search only for a specific topic. For Tieba, pass forum (for example 弱智吧 or its full official homepage URL) to browse the official Latest tab for that exact forum. In a roaming round that already has a configured Tieba forum, the round uses its own forum. Only metadata is returned: use watch for sampled images and comments for discussion. For autonomous browsing always pass roamId; skip uninteresting videos within the same bounded round. Does not post or promise full viewing.',
     ['read'],
-    { platform, roamId, forum: { type: 'string', maxLength: 300, description: 'Optional Tieba forum name or its official homepage URL.' } },
+    { platform, roamId, fromVideo: { type: 'string', maxLength: 2048, description: 'Bilibili only. BV id or video URL for related and collection candidates.' }, forum: { type: 'string', maxLength: 300, description: 'Optional Tieba forum name or its official homepage URL.' } },
     ['platform'],
   ),
   make(
@@ -273,7 +273,7 @@ export const SOCIALMEDIA_TOOL_DECLS: ReadonlyArray<Omit<ToolDef, 'handler'>> = [
   ),
   make(
     'socialmedia_publish',
-    'Publish a PUBLIC comment when the operator has enabled posting. Preparation binds platform, account, target and draft; never reuse a brief across destinations. A changed draft returns a renewed needs_review brief without sending. For a notification supply inboxId; otherwise supply a full target and a stable requestId, including for unsolicited thread replies. Xiaohongshu standalone comments use root=0 and parent=0 and require the separate owner-comment switch, a verified owner work, and one comment per work. Attach roamId during autonomous roaming. Reuse the same requestId when checking a retry. An unknown result is pending confirmation, not a definite failure. Do not bypass it by changing text or requestId at the same target. sent means accepted, not verified public visibility. An unknown result MUST be verified before another attempt; sent means an API receipt. Check visibility: public is guest-list verified, self-only is platform restricted, unconfirmed is inconclusive. Never repost self-only or unconfirmed receipts automatically.',
+    'Publish a PUBLIC comment when the operator has enabled posting. Preparation binds platform, account, target and draft; never reuse a brief across destinations. A changed draft returns a renewed needs_review brief without sending. For a notification supply inboxId, or pass the explicit briefId prepared from that inboxId to restore the same notification. Never mix it with another target or roamId. For a standalone comment supply a full target and a stable requestId, including for unsolicited thread replies. Xiaohongshu standalone comments use root=0 and parent=0 and require the separate owner-comment switch, a verified owner work, and one comment per work. Attach roamId during autonomous roaming. Reuse the same requestId when checking a retry. An unknown result is pending confirmation, not a definite failure. Do not bypass it by changing text or requestId at the same target. sent means accepted, not verified public visibility. An unknown result MUST be verified before another attempt; sent means an API receipt. Check visibility: public is guest-list verified, self-only is platform restricted, unconfirmed is inconclusive. Never repost self-only or unconfirmed receipts automatically.',
     ['speak'],
     {
       platform,

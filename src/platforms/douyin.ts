@@ -121,6 +121,8 @@ function commentPictureKey(target: CommentTarget) {
   return [target.oid, target.root, target.parent].join(':');
 }
 export function mapDouyinComment(v: Json, videoId: string, root?: string): PublicComment {
+  if ([v.aweme_id, v.item_id].some(value => value != null && String(value) !== videoId))
+    throw new PlatformError('评论所属作品与请求不符，已忽略。');
   const id = numericId(v.cid);
   return {
     id,
@@ -175,7 +177,7 @@ interface Capture {
   galleryUrls: Map<string, Array<string | null>>;
   commentPictures: Map<string, string[]>;
   rows: PublicComment[];
-  pages: Array<{ cursor: string; next: string; more: boolean; root: string }>;
+  pages: Array<{ oid: string; cursor: string; next: string; more: boolean; root: string }>;
   self?: Account;
   pending: Set<Promise<void>>;
 }
@@ -551,7 +553,9 @@ export class DouyinPlatform implements SocialPlatform {
     const id = url.searchParams.get('aweme_id') || url.searchParams.get('item_id');
     const root = url.searchParams.get('comment_id') || undefined;
     const pageId = id || (root ? data.rows.find((c) => c.id === root)?.target.oid : undefined);
-    if (!pageId) return;
+    if (!pageId || [url.searchParams.get('item_id'), json.aweme_id, json.item_id]
+      .some(value => value != null && String(value) !== pageId)) return;
+    if (root && data.rows.some(c => c.id === root && c.target.oid !== pageId)) return;
     const pendingRows: Array<{ row: Json; root?: string }> = (
       Array.isArray(json.comments) ? json.comments : []
     )
@@ -575,6 +579,7 @@ export class DouyinPlatform implements SocialPlatform {
     }
     data.rows = data.rows.slice(-180);
     data.pages.push({
+      oid: pageId,
       cursor: url.searchParams.get('cursor') || '0',
       next: String(json.cursor ?? ''),
       more: Boolean(Number(json.has_more)),
@@ -698,7 +703,9 @@ export class DouyinPlatform implements SocialPlatform {
       } catch (error) {
         this.detail = combined.aborted
           ? signal?.aborted
-            ? '本次任务被上游取消；这不是网页加载等待时间到期。'
+            ? signal.reason?.name === 'TimeoutError'
+              ? '本次任务达到上游等待上限，已停止。'
+              : '本次任务被上游取消；这不是网页加载等待时间到期。'
             : '本次操作达到总等待上限，已停止；不会无限等待。'
           : browserFailureReason(error);
         this.lastFailure = {
@@ -1160,7 +1167,7 @@ export class DouyinPlatform implements SocialPlatform {
   }
   private async pageVideo(p: Page, data: Capture, id: string): Promise<Video | undefined> {
     const cached = data.videos.get(id);
-    if (cached && (cached.kind !== 'images' || cached.imageCount)) return cached;
+    if (cached && (cached.kind === 'images' ? cached.imageCount : cached.durationSec > 0)) return cached;
     // The official web app may render the target gallery without a separate detail request.
     const embedded = await p.evaluate((wanted) => {
       const raw = document.querySelector('script#RENDER_DATA[type="application/json"]')?.textContent;
@@ -1196,7 +1203,6 @@ export class DouyinPlatform implements SocialPlatform {
       data.galleryUrls.set(id, douyinImageUrls(embedded));
       return video;
     }
-    if (cached) return cached;
     // Server-rendered pages may never request the detail API. Bind visible facts to an exact public hashtag link.
     const facts = await p.evaluate((wanted) => {
       const link = [...document.querySelectorAll<HTMLAnchorElement>('a[href]')].find((a) => {
@@ -1280,7 +1286,7 @@ export class DouyinPlatform implements SocialPlatform {
         kind: players.length ? ('video' as const) : ('images' as const),
       };
     }, id);
-    if (!facts) return;
+    if (!facts) return cached;
     const v: Video = {
       id,
       aid: id,
@@ -1310,7 +1316,7 @@ export class DouyinPlatform implements SocialPlatform {
           if (!item) return false;
           if (note || item.kind === 'images') return Boolean(item.imageCount);
           return true;
-        }, 15000);
+        }, note ? 15000 : this.timeoutMs());
         const video = await this.pageVideo(p, data, id);
         if (video && (!note || video.kind === 'images')) {
           this.detail = video.kind === 'images' ? '已读取抖音图文详情。' : '已读取抖音视频详情。';
@@ -1343,7 +1349,9 @@ export class DouyinPlatform implements SocialPlatform {
         const author = [...e.querySelectorAll<HTMLAnchorElement>('a[href*="/user/"]')].find(
           (n) => n.closest('[data-e2e="comment-item"]') === e && n.innerText.trim(),
         );
-        if (!cid || !author) return [];
+        if (!cid || !author || !e.getClientRects().length) return [];
+        const container = e.closest('[data-e2e-vid], [data-aweme-id]');
+        const owner = container?.getAttribute('data-e2e-vid') ?? container?.getAttribute('data-aweme-id');
         const images = [...e.querySelectorAll<HTMLImageElement>(
           '[data-e2e="comment-image"] img, img[data-e2e="comment-image"], .comment-image img, img.comment-image, .comment-pictures img',
         )].filter(img => img.closest('[data-e2e="comment-item"]') === e)
@@ -1370,6 +1378,7 @@ export class DouyinPlatform implements SocialPlatform {
         return [
           {
             cid,
+            owner,
             root,
             text: (copy?.textContent ?? '').trim().slice(0, 2000),
             images,
@@ -1380,6 +1389,17 @@ export class DouyinPlatform implements SocialPlatform {
       }),
     );
     for (const row of rows) {
+      // A modal can coexist with unrelated feed comments. The requested URL alone proves
+      // nothing about a row. Keep server ownership and thread identity authoritative.
+      const index = data.rows.findIndex(c => c.id === row.cid);
+      const known = data.rows[index];
+      const root = data.rows.find(c => c.id === row.root);
+      if (
+        (row.owner && row.owner !== id) ||
+        (known && (known.target.oid !== id || known.target.root !== row.root)) ||
+        (root && (root.target.oid !== id || root.target.root !== row.root)) ||
+        (row.owner !== id && !known && !root)
+      ) continue;
       const target = { oid: id, type: DOUYIN_VIDEO_TYPE, root: numericId(row.root), parent: numericId(row.cid) };
       const key = commentPictureKey(target);
       const images = row.images.flatMap(image => {
@@ -1389,7 +1409,6 @@ export class DouyinPlatform implements SocialPlatform {
       if (!data.commentPictures.has(key) && images.length) data.commentPictures.set(key, images);
       const imageCount = data.commentPictures.get(key)?.length;
       if (!row.text && !imageCount) continue;
-      const index = data.rows.findIndex((c) => c.id === row.cid);
       const comment: PublicComment = {
         id: numericId(row.cid),
         createdAt: index >= 0 ? data.rows[index].createdAt : undefined,
@@ -1419,24 +1438,30 @@ export class DouyinPlatform implements SocialPlatform {
     );
     await this.dismiss(p);
     const rows = p.locator('[data-e2e="comment-item"]');
+    const work = '[data-e2e-vid="' + id + '"], [data-aweme-id="' + id + '"]';
+    const ownButton = p.locator(work).locator('[data-e2e="feed-comment-icon"]');
     const visible = async () => {
       if (composingTopLevel && await p.locator('.comment-input-inner-container:visible').count() === 1) return true;
-      await this.pageComments(p, data, id);
+      const matched = await this.pageComments(p, data, id);
+      if (await ownButton.count())
+        return matched || data.pages.some(x => x.oid === id && x.root === '0');
       return Boolean(await rows.filter({ visible: true }).count());
     };
     // A panel which is still mounting must not be toggled shut by an impatient second click.
     await this.settle(p, data, visible, 1200);
     for (let attempt = 0; attempt < 2 && !(await visible()); attempt++) {
-      const buttons = p.locator('[data-e2e="feed-comment-icon"]');
+      const buttons = await ownButton.count() ? ownButton : p.locator('[data-e2e="feed-comment-icon"]');
       // The feed behind a work overlay can have an identical button at the same coordinates.
-      const frontButton = () => buttons.evaluateAll(elements => elements.findIndex(el => {
+      const frontButton = () => buttons.evaluateAll((elements, expected) => elements.findIndex(el => {
+        const work = el.closest('[data-e2e-vid], [data-aweme-id]');
+        if (work && (work.getAttribute('data-e2e-vid') ?? work.getAttribute('data-aweme-id')) !== expected) return false;
         const r = el.getBoundingClientRect();
         const left = Math.max(0, r.left), right = Math.min(innerWidth, r.right);
         const top = Math.max(0, r.top), bottom = Math.min(innerHeight, r.bottom);
         if (right <= left || bottom <= top) return false;
         const front = document.elementFromPoint((left + right) / 2, (top + bottom) / 2);
         return front !== null && el.contains(front);
-      }));
+      }), id);
       const tab = p.getByText('评论', { exact: true }).filter({ visible: true });
       // Work details often arrive before the player mounts its controls.
       await this.settle(p, data, async () =>
@@ -1457,7 +1482,7 @@ export class DouyinPlatform implements SocialPlatform {
       );
       if (await visible()) break;
       // Only an already populated but hidden panel gets a second opening attempt.
-      if (!(await rows.count())) break;
+      if (await ownButton.count() || !(await rows.count())) break;
     }
     await Promise.allSettled([...data.pending]);
     await this.pageComments(p, data, id);
@@ -1480,8 +1505,9 @@ export class DouyinPlatform implements SocialPlatform {
           )
           .join('|'),
       );
+    const pageCount = () => data.pages.filter(page => page.oid === id).length;
     const before = await fingerprint(),
-      pages = data.pages.length;
+      pages = pageCount();
     const last = rows.filter({ visible: true }).last();
     if (!(await last.count())) return false;
     await last.scrollIntoViewIfNeeded({ timeout: Math.min(waitMs, 5000) });
@@ -1492,27 +1518,30 @@ export class DouyinPlatform implements SocialPlatform {
       data,
       async () => {
         await this.pageComments(p, data, id);
-        return data.pages.length !== pages || (await fingerprint()) !== before;
+        return pageCount() !== pages || (await fingerprint()) !== before;
       },
       waitMs,
     );
-    return data.pages.length !== pages || (await fingerprint()) !== before;
+    return pageCount() !== pages || (await fingerprint()) !== before;
   }
-  private async rowFor(p: Page, data: Capture, id: string) {
+  private async rowFor(p: Page, data: Capture, oid: string, id: string) {
     const cid = numericId(id);
-    if (!data.rows.some((c) => c.id === cid))
+    if (!data.rows.some((c) => c.id === cid && c.target.oid === oid))
       throw new PlatformError('尚未读取这条评论，请先展开对应楼层。', 'rejected');
     const rows = p.locator('[data-e2e="comment-item"]');
     const matches = await rows.evaluateAll(
-      (es, id) =>
-        es.flatMap((e, index) =>
-          [...e.querySelectorAll('[id^="tooltip_"]')].some(
+      (es, { id, oid }) =>
+        es.flatMap((e, index) => {
+          const container = e.closest('[data-e2e-vid], [data-aweme-id]');
+          const owner = container?.getAttribute('data-e2e-vid') ?? container?.getAttribute('data-aweme-id');
+          if (!e.getClientRects().length || (owner && owner !== oid)) return [];
+          return [...e.querySelectorAll('[id^="tooltip_"]')].some(
             (n) => n.id === 'tooltip_' + id && n.closest('[data-e2e="comment-item"]') === e,
           )
             ? [index]
-            : [],
-        ),
-      cid,
+            : [];
+        }),
+      { id: cid, oid },
     );
     if (matches.length !== 1)
       throw new PlatformError('这条评论当前未唯一显示，未选择其他楼层。', 'rejected');
@@ -1548,8 +1577,10 @@ export class DouyinPlatform implements SocialPlatform {
     // Notifications may point beyond the first page. Locate the exact root in the official UI.
     for (let step = 0; step < 20 && Date.now() < deadline; step++) {
       await this.pageComments(p, data, target.oid);
+      if (data.rows.some(c => c.id === target.root && c.target.oid !== target.oid))
+        throw new PlatformError('官网显示原楼属于其他作品，已停止。请重新读取目标作品的评论，不补发旧稿。', 'rejected');
       try {
-        root = await this.rowFor(p, data, target.root);
+        root = await this.rowFor(p, data, target.oid, target.root);
         break;
       } catch (e) {
         if (!(e instanceof PlatformError)) throw e;
@@ -1572,10 +1603,10 @@ export class DouyinPlatform implements SocialPlatform {
       await this.pageComments(p, data, target.oid);
       const child =
         target.parent !== target.root &&
-        data.rows.find((c) => c.id === target.parent && c.target.root === target.root);
+        data.rows.find((c) => c.target.oid === target.oid && c.id === target.parent && c.target.root === target.root);
       if (child) {
         try {
-          await this.rowFor(p, data, target.parent);
+          await this.rowFor(p, data, target.oid, target.parent);
           return;
         } catch (e) {
           if (!(e instanceof PlatformError)) throw e;
@@ -1598,10 +1629,10 @@ export class DouyinPlatform implements SocialPlatform {
           await this.pageComments(p, data, target.oid);
           const child =
             target.parent !== target.root &&
-            data.rows.find((c) => c.id === target.parent && c.target.root === target.root);
+            data.rows.find((c) => c.target.oid === target.oid && c.id === target.parent && c.target.root === target.root);
           if (child) {
             try {
-              await this.rowFor(p, data, target.parent);
+              await this.rowFor(p, data, target.oid, target.parent);
               return true;
             } catch (e) {
               if (!(e instanceof PlatformError)) throw e;
@@ -1622,9 +1653,9 @@ export class DouyinPlatform implements SocialPlatform {
     await this.pageComments(p, data, target.oid);
     const child =
       target.parent !== target.root &&
-      data.rows.find((c) => c.id === target.parent && c.target.root === target.root);
+      data.rows.find((c) => c.target.oid === target.oid && c.id === target.parent && c.target.root === target.root);
     if (child) {
-      await this.rowFor(p, data, target.parent);
+      await this.rowFor(p, data, target.oid, target.parent);
       return;
     }
     throw new PlatformError('官网尚未展示指定子回复；已保留原目标，未改发其他楼层。', 'rejected');
@@ -1644,7 +1675,7 @@ export class DouyinPlatform implements SocialPlatform {
         let stalled = 0;
         for (let step = 0; step < 20 && Date.now() < deadline; step++) {
           const reachedCursor =
-            !cursor || data.pages.some((x) => x.root === t.root && x.cursor === cursor);
+            !cursor || data.pages.some((x) => x.oid === t.oid && x.root === t.root && x.cursor === cursor);
           if (reachedCursor && step >= page - 1) break;
           const moved = await this.scrollComments(
             p,
@@ -1656,16 +1687,22 @@ export class DouyinPlatform implements SocialPlatform {
           if (stalled >= 2) break;
         }
         const scope = t.root === '0' ? '0' : t.root;
-        const latest = data.pages.filter((x) => x.root === scope).at(-1);
-        const reached = !cursor || data.pages.some((x) => x.root === scope && x.cursor === cursor);
+        const latest = data.pages.filter((x) => x.oid === t.oid && x.root === scope).at(-1);
+        const reached = !cursor || data.pages.some((x) => x.oid === t.oid && x.root === scope && x.cursor === cursor);
         const rows = data.rows.filter(
           (c) =>
             c.target.oid === t.oid &&
             (t.root === '0' ? c.id === c.target.root : c.target.root === t.root),
         );
+        const firstPrompt = !rows.length && t.root === '0' && await p
+          .locator('[data-e2e-vid="' + t.oid + '"], [data-aweme-id="' + t.oid + '"]')
+          .locator('[data-e2e="feed-comment-icon"]:visible').filter({ hasText: /^\s*抢首评\s*$/ }).count();
         this.detail = rows.length
           ? '已读取官网提供的评论；未登录时数量可能受限。'
-          : '评论正文尚未读取成功；此结果不能证明登录失效。可稍后重读，或在配置页检查对应作品页面。';
+          : firstPrompt ? '目标作品显示「抢首评」，本次没有读到可核实的评论。'
+          : await p.locator('[data-e2e="comment-item"]').count()
+            ? '网页有评论节点，但未核实可读正文和作品归属，已忽略不确定楼层。不能据此判断作品没有评论。'
+            : '评论正文尚未读取成功；此结果不能证明登录失效。可稍后重读，或在配置页检查对应作品页面。';
         return {
           ...(rows.length
             ? {}
@@ -1812,75 +1849,76 @@ export class DouyinPlatform implements SocialPlatform {
       playerUrl(id),
       async (p, data) => {
         await this.dismiss(p);
-        await this.settle(p, data, async () => Boolean(await this.pageVideo(p, data, id)));
-        const observed = await this.pageVideo(p, data, id);
-        if (observed?.kind !== 'video' || Math.abs(observed.durationSec - video.durationSec) >= 2)
-          throw new PlatformError('目标视频尚未核对，未采样其他作品。', 'rejected');
-        // The page also contains a tiny 2.6-second placeholder player. Never return it as a real frame.
-        await p.waitForFunction(
-          (duration) =>
-            [...document.querySelectorAll('video')].some((v) => {
-              const r = v.getBoundingClientRect();
-              return (
-                r.width >= 160 &&
-                r.height >= 90 &&
-                Number.isFinite(v.duration) &&
-                Math.abs(v.duration - duration) < 2
-              );
-            }),
-          video.durationSec,
-          { timeout: 12000 },
-        );
-        const indices = await p.locator('video').evaluateAll(
-          (es, duration) =>
-            es.flatMap((e, i) => {
-              const v = e as HTMLVideoElement,
-                r = v.getBoundingClientRect();
-              return r.width >= 160 && r.height >= 90 && Math.abs(v.duration - duration) < 2
-                ? [i]
-                : [];
-            }),
-          video.durationSec,
-        );
-        if (indices.length !== 1)
-          throw new PlatformError('尚未找到唯一的目标播放器，未返回占位画面。', 'rejected');
-        const index = indices[0],
-          player = p.locator('video').nth(index);
-        const frames = [];
-        for (const time of times.slice(0, MAX_VIDEO_FRAMES)) {
-          signal?.throwIfAborted();
-          await player.evaluate(async (el, t) => {
-            const v = el as HTMLVideoElement;
-            v.pause();
-            if (v.readyState < 1)
-              await new Promise<void>((resolve, reject) => {
-                const timer = setTimeout(() => reject(Error('metadata timeout')), 6000);
-                v.addEventListener(
-                  'loadedmetadata',
-                  () => {
-                    clearTimeout(timer);
-                    resolve();
-                  },
-                  { once: true },
-                );
-              });
-            v.currentTime = Math.min(t, Math.max(0, v.duration - 0.1));
-          }, time);
-          await p.waitForFunction(
-            ({ index, time }) => {
-              const v = document.querySelectorAll('video')[index];
-              return v && v.readyState >= 2 && !v.seeking && Math.abs(v.currentTime - time) < 1;
-            },
-            { index, time: Math.min(time, Math.max(0, video.durationSec - 0.1)) },
-            { timeout: 8000 },
-          );
-          const atSec = await player.evaluate((el) => (el as HTMLVideoElement).currentTime);
-          const bytes = await player.screenshot({ type: 'jpeg', quality: 75, timeout: 6000 });
-          if (bytes.length < 1000)
-            throw new PlatformError('目标画面尚未解码，未返回空白图片。', 'network');
-          frames.push({ atSec, bytes });
+        this.operationStage = '核对视频详情';
+        let observed: Video | undefined;
+        await this.settle(p, data, async () => {
+          observed = await this.pageVideo(p, data, id);
+          return Boolean(observed && (observed.kind === 'images' || observed.durationSec > 0));
+        }, this.timeoutMs());
+        if (!observed) throw new PlatformError('等待结束，官网仍未提供目标作品编号 ' + id + ' 的详情。', 'network');
+        if (observed.kind !== 'video') throw new PlatformError('目标作品详情显示为图文，未按视频抽帧。', 'rejected');
+        if (!(observed.durationSec > 0) || !(video.durationSec > 0) || Math.abs(observed.durationSec - video.durationSec) >= 2)
+          throw new PlatformError('目标视频时长未匹配：初读 ' + video.durationSec + ' 秒，本次 ' + observed.durationSec + ' 秒。', 'rejected');
+        this.operationStage = '匹配目标播放器';
+        // A second slide may be preloaded with the same duration. Keep the exact DOM node across seeks.
+        const handle = await p.waitForFunction(({ id, duration }) => {
+          const tagged = document.querySelector('[data-e2e-vid] video');
+          const matches = [...document.querySelectorAll('video')].filter(v => {
+            const box = v.getBoundingClientRect();
+            if (box.width < 160 || box.height < 90 || box.bottom <= 0 || box.top >= innerHeight ||
+                box.right <= 0 || box.left >= innerWidth || !Number.isFinite(v.duration) ||
+                Math.abs(v.duration - duration) >= 2) return false;
+            if (tagged) return v.closest('[data-e2e-vid]')?.getAttribute('data-e2e-vid') === id;
+            return true;
+          });
+          return matches.length === 1 ? matches[0] : undefined;
+        }, { id, duration: video.durationSec }, { timeout: this.timeoutMs() }).catch(error => {
+          if (error instanceof Error && error.name === 'TimeoutError')
+            throw new PlatformError('等待结束，页面没有唯一可见且与目标作品编号、时长相符的播放器。', 'network');
+          throw error;
+        });
+        try {
+          const player = handle.asElement()!;
+          this.operationStage = '读取视频画面';
+          const frames = [];
+          for (const time of times.slice(0, MAX_VIDEO_FRAMES)) {
+            signal?.throwIfAborted();
+            await player.evaluate(async (el, t) => {
+              const v = el as HTMLVideoElement;
+              v.pause();
+              if (v.readyState < 1)
+                await new Promise<void>((resolve, reject) => {
+                  const timer = setTimeout(() => reject(Error('metadata timeout')), 6000);
+                  v.addEventListener(
+                    'loadedmetadata',
+                    () => {
+                      clearTimeout(timer);
+                      resolve();
+                    },
+                    { once: true },
+                  );
+                });
+              v.currentTime = Math.min(t, Math.max(0, v.duration - 0.1));
+            }, time);
+            await p.waitForFunction(
+              ({ v, time, id }) => {
+                const owner = v.closest('[data-e2e-vid]');
+                return v.isConnected && (!owner || owner.getAttribute('data-e2e-vid') === id) &&
+                  v.readyState >= 2 && !v.seeking && Math.abs(v.currentTime - time) < 1;
+              },
+              { v: player, time: Math.min(time, Math.max(0, video.durationSec - 0.1)), id },
+              { timeout: 8000 },
+            );
+            const atSec = await player.evaluate((el) => (el as HTMLVideoElement).currentTime);
+            const bytes = await player.screenshot({ type: 'jpeg', quality: 75, timeout: 6000 });
+            if (bytes.length < 1000)
+              throw new PlatformError('目标画面尚未解码，未返回空白图片。', 'network');
+            frames.push({ atSec, bytes });
+          }
+          return frames;
+        } finally {
+          await handle.dispose();
         }
-        return frames;
       },
       signal,
     );
@@ -1959,13 +1997,13 @@ export class DouyinPlatform implements SocialPlatform {
           if (t.root !== '0') {
             stage = this.operationStage = '展开指定楼层';
             await this.revealThread(p, data, t);
-            const observed = data.rows.find((c) => c.id === t.parent);
+            const observed = data.rows.find((c) => c.target.oid === t.oid && c.id === t.parent);
             if (observed?.target.root !== t.root)
               throw new PlatformError(
                 '评论所属主楼已更新，请使用本次读取返回的target再准备回复。',
                 'rejected',
               );
-            const row = await this.rowFor(p, data, t.parent),
+            const row = await this.rowFor(p, data, t.oid, t.parent),
               reply = await this.ownAction(row, t.parent, '回复');
             if (!reply)
               throw new PlatformError('这条评论的回复入口暂未显示，未改发其他位置。', 'rejected');
@@ -1988,6 +2026,12 @@ export class DouyinPlatform implements SocialPlatform {
           if ((await editors.count()) !== 1)
             throw new PlatformError('未找到唯一的抖音评论输入框，尚未提交。', 'rejected');
           const editor = editors.first();
+          const editorWork = await editor.evaluate(el => {
+            const work = el.closest('[data-e2e-vid], [data-aweme-id]');
+            return work?.getAttribute('data-e2e-vid') ?? work?.getAttribute('data-aweme-id');
+          });
+          if (editorWork && editorWork !== t.oid)
+            throw new PlatformError('评论框属于其他作品，未填写或提交。', 'rejected');
           await editor.fill(text);
           // The narrowest ancestor containing one visible send button avoids the video danmaku sender.
           let container = editor.locator('..');

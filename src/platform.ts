@@ -36,6 +36,7 @@ export interface ConversationBrief {
   id: string;
   platform: string;
   accountId: string;
+  inboxId?: string;
   target: CommentTarget;
   createdAt: string;
   purpose: string;

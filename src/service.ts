@@ -1,3 +1,4 @@
+import { sameTarget } from './conversation.ts';
 import { judgeParticipation } from './judgment.ts';
 import { assessPublicInput, PublicReplySkipped } from './safety.ts';
 import { MAX_REPLIES_PER_PERSON, douyinOperationBudgetMs } from './config.ts';
@@ -14,6 +15,13 @@ import {
 } from './platform.ts';
 import type { SocialMediaConfigSection } from './config.ts';
 import { SocialStore } from './store.ts';
+
+// Only exact, pre-submit browser failures qualify. A generic timeout may follow a click.
+const EARLY_RECHECK = new Set([
+  '评论区加载未完成（页面未就绪或等待超时），尚未提交；这不是平台审核回执。',
+  '目标作品页面加载未完成（页面未就绪或等待超时），尚未提交；这不是平台审核回执。',
+  '网页尚未展示目标评论；未改用其他楼层，也未提交。',
+]);
 
 interface PlatformState {
   id: string;
@@ -346,15 +354,25 @@ export class SocialService {
   private hasNotificationSend(i: InboxItem) {
     return this.store.hasSend(i.platform, i.accountId, i.target.oid, i.target.parent);
   }
+  private ownerMention(item: InboxItem) {
+    return item.platform === 'bilibili' && item.notificationType === 'mention' && Boolean(item.authorId) &&
+      this.focus.settings.enabled && this.focus.binding(item.accountId)?.ownerId === item.authorId;
+  }
+  hasPendingOwnerMention() {
+    const bili = this.cfg.platforms.bilibili;
+    return Boolean(bili?.enabled && bili.monitor.enabled && bili.posting.enabled && this.focus.settings.enabled &&
+      this.store.inbox().some(i => i.status === 'pending' && this.ownerMention(i) && this.notificationEnabled(i)));
+  }
+  private priorityReply(i: InboxItem) {
+    return this.postingAllowsTarget(i.platform, i.target) &&
+      (this.ownerMention(i) || (hasIndependentOwnerComments(i.platform) && this.autoReply(i)));
+  }
   private ownerPageFailure(item: InboxItem) {
-    if (item.status !== 'pending' || item.platform !== 'bilibili' || item.notificationType !== 'mention' ||
-        !this.focus.settings.enabled || this.focus.binding(item.accountId)?.ownerId !== item.authorId) return;
+    if (item.status !== 'pending' || !this.ownerMention(item)) return;
     const rows = this.store.operationSends(`bilibili:${item.accountId}:reply:${item.id}`);
     const first = rows[0];
     if (rows.length !== 1 || first.inboxId !== item.id || first.status !== 'rejected' || first.receiptId ||
-        first.detail !== '评论区加载未完成（页面未就绪或等待超时），尚未提交；这不是平台审核回执。' ||
-        first.target.oid !== item.target.oid || first.target.type !== item.target.type ||
-        first.target.root !== item.target.root || first.target.parent !== item.target.parent ||
+        !EARLY_RECHECK.has(first.detail ?? '') || !sameTarget(first.target, item.target) ||
         this.hasNotificationSend(item)) return;
     return first;
   }
@@ -440,33 +458,32 @@ export class SocialService {
     return Boolean(settings?.enabled && (target.parent !== '0' ||
       (platform !== 'tieba' && (platform !== 'xiaohongshu' || settings.allowTopLevelComments === true))));
   }
-  pendingReplies(ownerCommentsOnly = false) {
+  pendingReplies(priorityOnly = false) {
     if (this.storageLimit()) return [];
     return this.store
       .inbox()
       .filter(
         (i) =>
-          (!ownerCommentsOnly || Boolean(i.focusOwnerId && i.notificationType === 'focus-comment' && i.target.parent !== '0')) &&
           this.notificationEnabled(i, true) &&
+          (!priorityOnly || this.ownerMention(i) ||
+            Boolean(i.focusOwnerId && i.notificationType === 'focus-comment' && i.target.parent !== '0')) &&
           this.postingAllowsTarget(i.platform, i.target) &&
           !this.hasNotificationSend(i) &&
           assessPublicInput(i.text).action !== 'skip' &&
           !this.notificationLimit(i),
       );
   }
-  async deliver(sink: (item: InboxItem) => Promise<void>, recoverPending = false, ownerCommentsOnly = false, canDeliver = () => true) {
+  async deliver(sink: (item: InboxItem) => Promise<void>, recoverPending = false, priorityOnly = false, canDeliver = () => true) {
     if (this.delivering || this.storageLimit()) return;
     this.delivering = true;
     try {
       const actionable = new Set(recoverPending ? this.pendingReplies().map((i) => i.id) : []);
-      for (const i of this.store
+      for (const queued of this.store
         .inbox()
         .filter(
           (i) =>
-            (!ownerCommentsOnly || (
-              hasIndependentOwnerComments(i.platform) && this.autoReply(i) && this.postingAllowsTarget(i.platform, i.target)
-            )) &&
             this.notificationEnabled(i, recoverPending) &&
+            (!priorityOnly || this.priorityReply(i)) &&
             !this.hasNotificationSend(i) &&
             !(
               this.autoReply(i) &&
@@ -482,6 +499,7 @@ export class SocialService {
         )
         .sort(
           (a, b) =>
+            Number(this.ownerMention(b)) - Number(this.ownerMention(a)) ||
             Number(this.ownerRetryReady(b)) - Number(this.ownerRetryReady(a)) ||
             Number(Boolean(b.focusOwnerId && b.notificationType === 'focus-comment')) -
               Number(Boolean(a.focusOwnerId && a.notificationType === 'focus-comment')) ||
@@ -491,6 +509,10 @@ export class SocialService {
         )
         .slice(0, 3)) {
         if (!canDeliver()) break;
+        // An earlier delivery awaited the host. Re-read permissions, deferrals and receipts.
+        const i = this.store.getInbox(queued.id);
+        if (!i || !this.notificationEnabled(i, recoverPending) || (priorityOnly && !this.priorityReply(i)) ||
+            this.hasNotificationSend(i)) continue;
         const assessment = assessPublicInput(i.text),
           limit = this.notificationLimit(i),
           auto = this.autoReply(i);
@@ -503,6 +525,9 @@ export class SocialService {
           continue;
         }
         await sink({ ...i, ownerAutoReply: auto || undefined });
+        // A consumer may already have deferred or completed the item while handling the event.
+        const latest = this.store.getInbox(i.id);
+        if (!latest || latest.status !== 'pending' || latest.retryAt !== i.retryAt) continue;
         this.store.updateInbox(i.id, {
           delivered: true,
           deliveredAt: new Date().toISOString(),
@@ -590,6 +615,13 @@ export class SocialService {
     )
       return '今日通知回应额度已用完，请留到明天。';
   }
+  focusMentionUsage(accountId: string) {
+    const today = this.day(new Date().toISOString());
+    const used = this.store.mentionAttempts(accountId)
+      .filter(r => r.status !== 'rejected' && this.day(r.at) === today).length;
+    const limit = this.cfg.focus.maxDailyMentions ?? 3;
+    return { used, limit, remaining: Math.max(0, limit - used) };
+  }
   private day(iso: string) {
     return new Intl.DateTimeFormat('en-CA', {
       timeZone: this.timezone,
@@ -672,6 +704,8 @@ export class SocialService {
       if (item.accountId !== account.id || item.platform !== input.platform)
         throw new Error('该消息属于其他账号，不能用当前账号回复。');
       target = adapter.normalizeTarget(item.target);
+      if (input.target !== undefined && !sameTarget(target, adapter.normalizeTarget(input.target)))
+        throw Error('待办目标楼层已变化，未发送。');
     } else {
       target = adapter.normalizeTarget(input.target);
     }
@@ -687,11 +721,11 @@ export class SocialService {
       const prior = this.store.operationSends(operationId).at(-1);
       if (!prior) return;
       if (prior.status === 'rejected' && !input.retryRejected && prior.text !== text &&
-          JSON.stringify(prior.target) === JSON.stringify(target))
+          sameTarget(prior.target, target))
         throw Error('上次明确未提交。核对上次原因并解决后，可沿用原操作编号和目标，携新草稿的 briefId 与 retryRejected=true 重试。上次原因：' + prior.detail);
       if (
         (prior.text !== text && !(input.retryRejected && prior.status === 'rejected')) ||
-        JSON.stringify(prior.target) !== JSON.stringify(target)
+        !sameTarget(prior.target, target)
       )
         throw Error('同一操作编号的内容发生变化，请先核实原发送记录。');
       if (prior.status !== 'rejected' || !input.retryRejected || (input.retryOf && input.retryOf !== prior.id))
@@ -711,7 +745,7 @@ export class SocialService {
           r.platform === input.platform &&
           r.accountId === account.id &&
           ['unknown', 'sending'].includes(r.status) &&
-          JSON.stringify(r.target) === JSON.stringify(target),
+          sameTarget(r.target, target),
       );
     if (pending)
       return {
@@ -729,7 +763,7 @@ export class SocialService {
         !b ||
         b.platform !== input.platform ||
         b.accountId !== account.id ||
-        JSON.stringify(b.target) !== JSON.stringify(target) ||
+        !sameTarget(b.target, target) ||
         b.draft !== text ||
         JSON.stringify(b.mention) !== JSON.stringify(mention) ||
         Date.now() - Date.parse(b.createdAt) > 3600000
@@ -744,31 +778,7 @@ export class SocialService {
         binding.ownerId !== mention.id
       )
         throw Error('@对象与当前本地特别关注绑定不一致，未提交。');
-      if ((this.cfg.platforms[input.platform].posting.transport ?? 'browser') !== 'api')
-        throw Error('主动@目前需要在本地显式选择接口发评；网页不会自动切换。');
-      const today = this.day(new Date().toISOString());
-      if (
-        this.store
-          .outbox()
-          .filter(
-            (r) =>
-              r.platform === 'bilibili' &&
-              r.accountId === account.id &&
-              r.mention &&
-              r.status !== 'rejected' &&
-              this.day(r.createdAt) === today,
-          ).length +
-          this.store
-            .dynamicPosts(account.id)
-            .filter(
-              (r) =>
-                r.mention &&
-                r.attemptedAt &&
-                r.status !== 'rejected' &&
-                this.day(r.attemptedAt) === today,
-            ).length >=
-        (this.cfg.focus.maxDailyMentions ?? 3)
-      )
+      if (!this.focusMentionUsage(account.id).remaining)
         throw new PublicReplySkipped('今天主动@特别关注已达上限。');
     };
     validateMention();
@@ -807,6 +817,9 @@ export class SocialService {
     if (recovered) return recovered;
     const attempts = this.store.operationSends(operationId);
     const savedSource = input.inboxId ? this.store.getInbox(input.inboxId) : undefined;
+    if (input.inboxId && (!savedSource || savedSource.accountId !== account.id ||
+        savedSource.platform !== input.platform || !sameTarget(adapter.normalizeTarget(savedSource.target), target)))
+      throw new PublicReplySkipped('待办、账号或目标楼层已变化，未发送。');
     const source = savedSource
       ? { ...savedSource, ownerAutoReply: this.autoReply(savedSource) || undefined }
       : undefined;
@@ -876,7 +889,7 @@ export class SocialService {
     const unresolved = records.find(
       (r) =>
         ['unknown', 'sending'].includes(r.status) &&
-        JSON.stringify(r.target) === JSON.stringify(target),
+        sameTarget(r.target, target),
     );
     if (unresolved)
       return {

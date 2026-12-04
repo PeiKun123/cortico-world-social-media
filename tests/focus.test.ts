@@ -690,3 +690,49 @@ it('can catch up an already baselined owner comment when existing replies are ex
   );
   expect(x.store.inbox().filter((i) => i.target.parent === '101')).toHaveLength(1);
 });
+
+it.each(['head', 'later', 'cancel'] as const)('bounds Douyin focus and preserves progress on %s', async mode => {
+  const { cfg, store } = setup();
+  const ownerId = 'MS4wLjABAAAAfocus_owner', account = { id: 'bot', name: '小号' };
+  cfg.platforms.douyin.focus = { ...cfg.focus, enabled: true, account: 'https://www.douyin.com/user/' + ownerId,
+    maxVideos: 3, autoReplyNewComments: true, replyExistingComments: true };
+  cfg.douyinBrowser = { ...cfg.douyinBrowser!, pageWaitSeconds: 60 };
+  const focus = new OwnerFocus(cfg, store, 'douyin');
+  const items = ['99','98','97'].map(aid => ({ aid, id: aid, ownerId, title: aid, url: 'https://www.douyin.com/video/' + aid }));
+  const deadline = new AbortController(), caller = new AbortController();
+  const timeout = vi.spyOn(AbortSignal, 'timeout').mockReturnValue(deadline.signal);
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now());
+  try {
+    await focus.poll({
+      creatorVideos: async () => ({ items }),
+      comments: async (_target, page, signal) => {
+        if (page === 1 && mode !== 'head') return { items: [contact('101', 1)], nextCursor: '10' };
+        if (mode === 'cancel') caller.abort();
+        else deadline.abort(new DOMException('deadline', 'TimeoutError'));
+        signal!.throwIfAborted();
+        return {};
+      },
+    }, account, caller.signal);
+    expect(timeout).toHaveBeenCalledWith(420000);
+    expect(store.inbox().filter(i => i.notificationType === 'focus-comment')).toHaveLength(mode === 'head' ? 0 : 1);
+    if (mode === 'cancel') {
+      expect(focus.status(account.id).check?.error).toBeUndefined();
+      return;
+    }
+    expect(focus.status(account.id).check?.error).toContain('本轮等待上限');
+    expect(focus.status(account.id).check?.cursor).toBe(1);
+    timeout.mockRestore();
+    clock.mockReturnValue(Date.now() + 3600000);
+    const order: string[] = [];
+    await focus.poll({ creatorVideos: async () => ({ items }), comments: async t => {
+      order.push(t.oid);
+      return { items: [] };
+    } }, account);
+    expect(order[0]).toBe('98');
+    expect(order).toContain('99');
+    expect(focus.status(account.id).check?.error).toBeUndefined();
+  } finally {
+    timeout.mockRestore();
+    clock.mockRestore();
+  }
+});

@@ -12,6 +12,11 @@ export type PostVisualLevel = keyof typeof POST_VISUAL_LEVELS;
 export const isPublicPostPlatform = (value: unknown): value is PublicPostPlatform =>
   value === 'tieba' || value === 'xiaohongshu';
 
+export function tiebaFloorUrl(oid: string, floor: string) {
+  if (!/^[1-9][0-9]{0,21}$/.test(oid) || !/^[1-9][0-9]{0,21}$/.test(floor)) return;
+  return new URL('/p/' + oid + '?pid=' + floor + '#' + floor, POST_ORIGINS.tieba);
+}
+
 export function tiebaForumUrl(input: string) {
   const candidate = input.trim();
   const link = URL.parse(candidate);

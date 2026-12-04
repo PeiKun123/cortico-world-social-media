@@ -314,6 +314,11 @@ describe('social service', () => {
       throw new PlatformError('超时', 'network');
     };
     await x.s.publish({ platform: 'bilibili', requestId: 'one', text: '你好', target });
+    // Historical records need not preserve the current normalizer's property order.
+    x.adapter.normalizeTarget = raw => {
+      const { parent, root, oid, type } = normalizeTarget(raw);
+      return { parent, root, oid, type };
+    };
     x.adapter.send = async () => {
       throw Error('不应再次发送');
     };
@@ -386,14 +391,44 @@ describe('social service', () => {
   });
 });
 
-it.each(['owner','other','unknown','platform'] as const)('schedules one early look only for an unsubmitted owner mention: %s', async kind => {
+it('prioritises only bound owner mentions and respects monitor changes during delivery', async () => {
+  const { s, store, cfg } = setup();
+  cfg.focus = { ...cfg.focus, enabled: true, account: '7', autoReplyNewComments: false };
+  await s.connect('bilibili');
+  for (const authorId of ['8', '9', '10', '7']) {
+    store.addInbox({ id: authorId, platform: 'bilibili', accountId: '42', authorId,
+      author: '同名用户', text: '@小鲸鱼 聊聊这个', notificationType: 'mention',
+      target: { ...target, parent: authorId }, occurredAt: Number(authorId) === 7 ? 100 : 1,
+      delivered: false, status: 'pending' });
+  }
+  const seen: string[] = [];
+  expect(s.hasPendingOwnerMention()).toBe(true);
+  expect(s.pendingReplies(true).map(i => i.id)).toEqual(['7']);
+  await s.deliver(async item => {
+    seen.push(item.id);
+    s.deferInbox(item.id, 10);
+  }, false, true);
+  expect(seen).toEqual(['7']);
+  expect(store.getInbox('7')?.delivered).toBe(false);
+  expect(s.hasPendingOwnerMention()).toBe(false);
+  await s.deliver(async item => {
+    seen.push(item.id);
+    cfg.platforms.bilibili.monitor.enabled = false;
+  });
+  expect(seen).toHaveLength(2);
+});
+
+it.each(['owner','missingFloor','other','unknown','platform','wrongFloor'] as const)('schedules one early look only for an unsubmitted owner mention: %s', async kind => {
   const { s, cfg, store, adapter } = setup();
   cfg.focus = { ...cfg.focus, enabled: true, account: '7' };
   const item = { id: 'at', platform: 'bilibili', accountId: '42', authorId: kind === 'other' ? '8' : '7',
     author: '观众', text: '@小鲸鱼 总结一下', notificationType: 'mention' as const, target,
     occurredAt: 100, delivered: true, status: 'pending' as const };
   store.addInbox(item);
-  const fail = '评论区加载未完成（页面未就绪或等待超时），尚未提交；这不是平台审核回执。';
+  const eligible = kind === 'owner' || kind === 'missingFloor';
+  const fail = kind === 'missingFloor' ? '网页尚未展示目标评论；未改用其他楼层，也未提交。'
+    : kind === 'wrongFloor' ? '网页回复框与目标楼层不符，未提交。'
+    : '评论区加载未完成（页面未就绪或等待超时），尚未提交；这不是平台审核回执。';
   adapter.send = vi.fn(async () => { throw new PlatformError(kind === 'platform' ? '平台拒绝' : fail,
     kind === 'unknown' ? 'network' : 'rejected'); });
   const input = { platform: 'bilibili', inboxId: 'at', text: '这个小细节真可爱。' };
@@ -401,10 +436,10 @@ it.each(['owner','other','unknown','platform'] as const)('schedules one early lo
   s.deferInbox('at', 40);
   const now = Date.now();
   const delay = Date.parse(store.getInbox('at')!.retryAt!) - now;
-  expect(delay).toBeGreaterThan((kind === 'owner' ? 2 : 40) * 60000 - 5000);
-  expect(delay).toBeLessThanOrEqual((kind === 'owner' ? 2 : 40) * 60000);
+  expect(delay).toBeGreaterThan((eligible ? 2 : 40) * 60000 - 5000);
+  expect(delay).toBeLessThanOrEqual((eligible ? 2 : 40) * 60000);
   expect(s.ownerRetryReady(store.getInbox('at'))).toBe(false);
-  if (kind !== 'owner') return;
+  if (!eligible) return;
   expect(s.handleInbox('at').status).toBe('pending');
   // Upgrade the original long deferral, then run the normal delivery and publish paths.
   store.updateInbox('at', { ownerRetryAt: undefined, retryAt: new Date(now + 40 * 60000).toISOString() });
@@ -1336,7 +1371,20 @@ it('retains a known pre-submit UI failure as pending unless intentionally skippe
   expect(x.sends()).toBe(0);
 });
 
-it('requires a saved focus brief and enforces UID, explicit API transport and mention quota', async () => {
+it('shares the daily mention quota with attempted dynamics, including uncertain results', () => {
+  const x = setup();
+  x.cfg.focus.maxDailyMentions = 3;
+  const now = new Date().toISOString();
+  for (const status of ['prepared', 'sending', 'unknown', 'rejected'] as const)
+    x.store.saveDynamicPost({
+      id: status, accountId: '42', text: '一起看看', mention: { id: '7', name: '主人' },
+      createdAt: now, attemptedAt: status === 'prepared' ? undefined : now, status,
+    });
+  expect(x.s.focusMentionUsage('42')).toEqual({ used: 2, limit: 3, remaining: 1 });
+  expect(x.s.focusMentionUsage('43').used).toBe(0);
+});
+
+it.each(['browser', 'api'] as const)('requires a saved focus brief and enforces UID and mention quota on %s', async transport => {
   const x = setup();
   await x.s.connect('bilibili');
   x.cfg.focus.enabled = true;
@@ -1371,17 +1419,8 @@ it('requires a saved focus brief and enforces UID, explicit API transport and me
     guidance: [],
     mention,
   });
-  x.cfg.platforms.bilibili.posting.transport = 'browser';
-  await expect(
-    x.s.publish({
-      platform: 'bilibili',
-      requestId: 'wrong-transport',
-      target: t,
-      text: '来看看',
-      preparation: prep,
-    }),
-  ).rejects.toThrow(/接口/);
-  x.cfg.platforms.bilibili.posting.transport = 'api';
+  x.cfg.platforms.bilibili.posting.transport = transport;
+  expect(x.s.focusMentionUsage('42')).toEqual({ used: 0, limit: 1, remaining: 1 });
   let sentMention: unknown;
   x.adapter.send = async (_t, _body, _signal, _account, m) => {
     sentMention = m;
@@ -1396,6 +1435,7 @@ it('requires a saved focus brief and enforces UID, explicit API transport and me
   });
   expect(r.status).toBe('sent');
   expect(sentMention).toEqual(mention);
+  expect(x.s.focusMentionUsage('42')).toEqual({ used: 1, limit: 1, remaining: 0 });
   expect(r.mention).toEqual(mention);
   expect(
     await x.s.publish({

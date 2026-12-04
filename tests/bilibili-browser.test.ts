@@ -84,6 +84,47 @@ describe.skipIf(!findBrowserExecutable())('official page submission boundaries',
     );
     return { page, accepted: () => accepted };
   }
+  it.each(['ok', 'missing', 'wrong', 'extra', 'duplicate', 'disabled'] as const)(
+    'selects a native owner mention and checks its final account mapping (%s)',
+    async mode => {
+      const page = await browser.newPage();
+      await page.context().setOffline(true);
+      let sent = 0;
+      const top = { oid: '99', type: 1, root: '0', parent: '0' };
+      const mention = { id: '7', name: '主人' };
+      await page.route('**/*', route => {
+        if (route.request().url().includes('/x/v2/reply/add')) {
+          sent++;
+          return route.fulfill({ json: { code: 0, data: { rpid_str: '77' } } });
+        }
+        return route.fulfill({ contentType: 'text/html', body: `
+          <meta charset="utf-8"><bili-comments-header-renderer><bili-comment-box>
+          <textarea></textarea><div id="suggest" hidden><button data-mid="7">主人</button></div>
+          <div id="pub"><button>发布</button></div></bili-comment-box></bili-comments-header-renderer>
+          <script>
+          const mode=${JSON.stringify(mode)}, ed=document.querySelector('textarea');
+          let chosen=false;
+          if(mode==='duplicate')suggest.append(suggest.firstChild.cloneNode(true));
+          ed.oninput=()=>suggest.hidden=ed.value!=='@主人';
+          suggest.onclick=()=>{chosen=true;ed.value='@主人 ';suggest.hidden=true;ed.focus()};
+          pub.firstChild.onclick=()=>fetch('https://api.bilibili.com/x/v2/reply/add',{method:'POST',
+            body:new URLSearchParams({oid:'99',type:'1',message:ed.value,at_name_to_mid:!chosen||mode==='missing'?'{}':
+              mode==='wrong'?'{"主人":8}':mode==='extra'?'{"主人":7,"别人":9}':'{"主人":7}'})});
+          </script>` });
+      });
+      try {
+        await page.goto(commentPageUrl(top));
+        let checks = 0;
+        const outcome = submitCommentPage(page, top, text, undefined, 1200,
+          () => mode !== 'disabled' || ++checks < 2, mention);
+        if (mode === 'ok') await expect(outcome).resolves.toMatchObject({ receiptId: '77' });
+        else await expect(outcome).rejects.toThrow(
+          mode === 'duplicate' ? /候选不唯一/ : mode === 'disabled' ? /权限未能核实/ : /匹配的@账号编号/,
+        );
+        expect(sent).toBe(mode === 'ok' ? 1 : 0);
+      } finally { await page.close(); }
+    },
+  );
   it('uses the visible header editor rather than a hidden unused reply box for top-level comments', async () => {
     const page = await browser.newPage();
     await page.context().setOffline(true);
@@ -190,9 +231,15 @@ describe.skipIf(!findBrowserExecutable())('official page submission boundaries',
   it('blocks a page retry while preserving the first accepted receipt', async () => {
     const x = await fixture({ twice: true });
     try {
-      expect((await submitCommentPage(x.page, target, text, undefined, 1000)).receiptId).toBe(
-        '1234567890123456789',
-      );
+      // Two browser requests arrive while the first is still checking the current account.
+      let checks = 0;
+      const current = async () => {
+        if (++checks > 1) await new Promise(resolve => setTimeout(resolve, 100));
+        return true;
+      };
+      const receipt = await submitCommentPage(x.page, target, text, undefined, 2000, current);
+      expect(receipt.receiptId).toBe('1234567890123456789');
+      expect(checks).toBe(2); // Before click and before forwarding the single allowed request.
       expect(x.accepted()).toBe(1);
     } finally {
       await x.page.close();

@@ -6,7 +6,7 @@ import type { DynamicPost } from '../dynamic-publishing.ts';
 import type { PublicDynamic } from '../platforms/bilibili-dynamics.ts';
 import { focusView, focusStatus, type FocusSnapshot } from './focus.ts';
 import {
-  buildInteractions,
+  buildInteractions, deliveryGroup, matchesEntry,
   filterInteractions,
   safeBiliLink,
   type InteractionFilter,
@@ -26,6 +26,11 @@ import type { WebUiPanelContext } from 'cortico/web/shared/client-panel.ts';
 import type { InboxItem, SendRecord, PublicVideo, PublicComment } from '../platform.ts';
 import './style.css';
 interface Snapshot {
+  biliMentions?: {
+    usedToday: number | null;
+    limit: number;
+    recent: Array<{ at: string; kind: 'comment' | 'dynamic'; status: string; name: string; text: string; url?: string }>;
+  };
   activeHours?: { open: boolean; timezone: string };
   recordsRevision?: string;
   dynamics?: {
@@ -87,6 +92,7 @@ interface Snapshot {
     enabled: boolean;
     usedToday: number;
     limits: RoamingConfig;
+    active?: RoamSession;
     recent: RoamSession[];
     platforms?: Record<string, { limits: RoamingConfig; usedToday: number }>;
   };
@@ -206,7 +212,7 @@ export function connectionEvidence(state: Snapshot, platform: string, read?: Com
         value: mention ? '已提交含@内容' : '尚未验证',
         detail: mention
           ? '已有带@内容的成功回执；对方是否收到通知仍未验证。'
-          : '先绑定主人并开启允许主动@。动态内原生@与评论接口@路径不同。',
+          : '先绑定主人并允许主动 @。评论和动态共用每日次数，网页须核对所选账号。',
       },
     );
   }
@@ -388,7 +394,7 @@ export function mount(ctx: WebUiPanelContext, settingsMode = false) {
   alert.setAttribute('role', 'status');
   alert.setAttribute('aria-live', 'polite');
   alert.hidden = true;
-  const summary = el('p', '正在读取连接状态…', 'sm-summary');
+
   const controls = el('div', undefined, 'sm-controls');
   function toggle(label: string, key: string) {
     const wrap = el('label', undefined, 'sm-toggle');
@@ -459,7 +465,7 @@ export function mount(ctx: WebUiPanelContext, settingsMode = false) {
   function button(label: string, action: () => Promise<void>, parent: HTMLElement = toolbar) {
     const b = el('button', label);
     b.type = 'button';
-    b.addEventListener('click', () => void perform(action, b), { signal: ctx.signal });
+    b.onclick = () => { if (!ctx.signal.aborted) void perform(action, b); };
     parent.append(b);
     return b;
   }
@@ -486,6 +492,72 @@ export function mount(ctx: WebUiPanelContext, settingsMode = false) {
     const account = await ctx.invoke<{ id: string; name: string }>('connect');
     await refresh();
     return { detail: '登录有效 · ' + account.name + '（UID ' + account.id + '）' };
+  });
+  const suggestions = fold('相关推荐与合集');
+  const suggestionBar = el('div', undefined, 'sm-public-search');
+  const suggestionInput = el('input');
+  suggestionInput.placeholder = 'BV 号或 B 站视频链接';
+  suggestionInput.setAttribute('aria-label', '推荐来源视频');
+  suggestionBar.append(suggestionInput);
+  const suggestionStatus = el('p', '', 'sm-muted');
+  suggestionStatus.setAttribute('role', 'status');
+  const suggestionGroups = el('div', undefined, 'sm-bili-suggestions');
+  suggestions.append(
+    el('p', '查看播放页右侧的视频，点标题可以接着逛。这里只预览，不发言。', 'sm-muted'),
+    suggestionBar, suggestionStatus, suggestionGroups,
+  );
+  type Suggestion = { id: string; title: string; author?: string; duration?: string };
+  async function previewSuggestions(input: string) {
+    if (suggestionInput.disabled) return;
+    suggestionGroups.replaceChildren();
+    suggestionInput.value = input.trim();
+    if (!suggestionInput.value) {
+      suggestionStatus.textContent = '先填一个视频，或点上方「看看下一条推荐」自动填入。';
+      suggestionInput.focus();
+      return;
+    }
+    suggestionInput.disabled = previewButton.disabled = true;
+    suggestionStatus.textContent = '正在读取播放页…';
+    try {
+      const result = await ctx.invoke<{ fromVideo: string; related: Suggestion[]; collection: Suggestion[] }>(
+        'biliSuggestionsCheck', [suggestionInput.value],
+      );
+      if (ctx.signal.aborted) return;
+      suggestionInput.value = result.fromVideo;
+      suggestionStatus.textContent = result.related.length || result.collection.length
+        ? '来自 ' + result.fromVideo
+        : '这次没有读到可继续浏览的视频，可以换一条试试。';
+      for (const [label, items] of [['相关推荐', result.related], ['同一合集', result.collection]] as const) {
+        if (!items.length) continue;
+        const list = el('ul', undefined, 'sm-public-matches');
+        for (const item of items) {
+          const li = el('li');
+          const pick = button(item.title || item.id, () => previewSuggestions(item.id), li);
+          const info = [item.author, item.duration].filter(Boolean).join(' · ');
+          if (info) pick.append(el('small', info, 'sm-muted'));
+          list.append(li);
+        }
+        const group = el('section');
+        group.append(el('h4', label), list);
+        suggestionGroups.append(group);
+      }
+    } catch (error) {
+      suggestionStatus.textContent = error instanceof Error ? error.message : '读取失败，请稍后再试。';
+    } finally {
+      suggestionInput.disabled = previewButton.disabled = false;
+    }
+  }
+  const previewButton = button('查看推荐与合集', () => previewSuggestions(suggestionInput.value), suggestionBar);
+  suggestionInput.onkeydown = event => {
+    if (event.key === 'Enter' && !event.isComposing) {
+      event.preventDefault();
+      previewButton.click();
+    }
+  };
+  diagnosticButton('看看下一条推荐', '正在读取 B 站首页推荐…', async () => {
+    const result = await ctx.invoke<{ detail: string; id: string }>('biliFeedCheck');
+    if (result.id && !suggestionInput.value.trim()) suggestionInput.value = result.id;
+    return result;
   });
   const browserDiagnostic = diagnosticButton(
     '检查网页发评',
@@ -559,25 +631,22 @@ export function mount(ctx: WebUiPanelContext, settingsMode = false) {
   }
   const startTime = clockInput('开始');
   const endTime = clockInput('结束');
-  const hoursSave = button('保存时段', async () => {
-    if (!startTime.value || !endTime.value) throw Error('请填写开始和结束时间。');
-    await saveConfig('world:socialmedia', {
+  function hourValues() {
+    return {
       'worlds.socialmedia.activeHours.enabled': hoursOn.checked,
       'worlds.socialmedia.activeHours.start': startTime.value,
       'worlds.socialmedia.activeHours.end': endTime.value,
-    });
-    hoursDirty = false;
-    await refresh();
-  }, hoursBox);
+    };
+  }
   let hoursDirty = false;
   function hoursEdited() {
     hoursDirty = true;
-    hoursSave.disabled = false;
+    refreshSaveHints();
     hoursFields.hidden = !hoursOn.checked;
   }
   hoursOn.addEventListener('change', hoursEdited, { signal: ctx.signal });
   for (const input of [startTime, endTime]) input.addEventListener('input', hoursEdited, { signal: ctx.signal });
-  hoursSave.before(hoursLabel, hoursStatus, hoursFields);
+  hoursBox.append(hoursLabel, hoursStatus, hoursFields);
   hoursBox.append(el('small', '支持跨午夜，起止相同表示全天。休息时保留评论待办，暂停新的闲逛、群聊通知和主动动态。'));
   function browserPlatform(id: 'douyin', title: string, description: string) {
     const section = el('section', undefined, 'sm-config-section sm-platform-card');
@@ -769,12 +838,13 @@ export function mount(ctx: WebUiPanelContext, settingsMode = false) {
     toolbar,
     connectionResults,
     loginBox,
-
+    suggestions,
   );
   const extraInputs = new Map<string, HTMLInputElement | HTMLSelectElement>();
   const dirtyExtras = new Set<string>();
   type SaveScope = 'bilibili' | 'douyin' | PublicPostPlatform | 'resources';
-  const saveHints = new Map<string, HTMLElement>();
+  const saveHints = new Map<string, { hint: HTMLElement; submit: HTMLButtonElement; title: string }>();
+  let savingSettings = false;
   function settingScope(key: string): SaveScope {
     if (key.startsWith('worlds.socialmedia.media.')) return 'resources';
     if (
@@ -786,10 +856,18 @@ export function mount(ctx: WebUiPanelContext, settingsMode = false) {
     return isPublicPostPlatform(platform) ? platform : 'bilibili';
   }
   function refreshSaveHints() {
-    for (const [id, hint] of saveHints) {
-      const n = [...dirtyExtras].filter((k) => settingScope(k) === id).length;
-      if (hint.parentElement) hint.parentElement.dataset.dirty = String(n > 0);
-      hint.textContent = n ? n + '项修改待保存' : '无待保存修改';
+    const changed = [...dirtyExtras].map(settingScope);
+    const shared = changed.filter(k => k === 'resources').length;
+    for (const [id, { hint, submit, title }] of saveHints) {
+      const local = changed.filter(k => k === id).length;
+      const scopes = [local && title + ' ' + local + ' 项', shared && '全局画面 ' + shared + ' 项', hoursDirty && '全平台时段'].filter(Boolean);
+      const bar = hint.parentElement!;
+      bar.dataset.dirty = String(scopes.length > 0);
+      platformButtons.get(id)!.dataset.edited = String(local > 0);
+      submit.disabled = savingSettings || !scopes.length;
+      submit.textContent = scopes.length > 1 ? '保存这些修改'
+        : shared ? '保存画面设置' : hoursDirty ? '保存时段' : '保存' + title + '设置';
+      hint.textContent = savingSettings ? '正在保存…' : scopes.length ? '待保存 · ' + scopes.join('、') : '无待保存修改';
     }
   }
 
@@ -1100,6 +1178,7 @@ export function mount(ctx: WebUiPanelContext, settingsMode = false) {
       b.replaceChildren(
         el('strong', label),
         el('small', key === 'free' ? '阅读不限量 · 高消耗' : values.maxDailySessions + '轮/天'),
+        el('small', '空闲 ' + values.idleMinutes + ' 分钟 · 间隔 ' + values.minIntervalMinutes + ' 分钟'),
         el('small', {
           light: '空闲很久才逛，适合减少后台请求。',
           balanced: '偶尔主动看新内容，适合日常。',
@@ -1113,7 +1192,7 @@ export function mount(ctx: WebUiPanelContext, settingsMode = false) {
       status,
       el(
         'p',
-        '选择后立即生效，仅调整本平台。',
+        '点选立即应用本平台的等待时间与闲逛额度，覆盖这些项目的手动调整。不会开启发言权限。',
         'sm-muted',
       ),
       choices,
@@ -1383,12 +1462,20 @@ export function mount(ctx: WebUiPanelContext, settingsMode = false) {
   }
   for (const [id, fields] of roamFields) roamCards.get(id)!.append(fields);
   groupSection.append(groupAdvanced);
-  const saveExtras = async (scope: SaveScope) => {
+  function revealInvalid(input: HTMLElement) {
+    const pane = input.closest<HTMLElement>('[data-setting-pane]');
+    const id = pane?.closest<HTMLElement>('.sm-platform-card')?.dataset.platform;
+    if (id && pane) showCategory.get(id)?.(pane.dataset.settingPane!);
+    for (let parent = input.parentElement; parent; parent = parent.parentElement)
+      if (parent.tagName === 'DETAILS') (parent as HTMLDetailsElement).open = true;
+    input.focus();
+  }
+  const saveExtras = async (scope: Exclude<SaveScope, 'resources'>) => {
     const values: Record<string, unknown> = {};
     for (const [key, input] of extraInputs) {
-      if (settingScope(key) !== scope || !dirtyExtras.has(key)) continue;
+      if (!dirtyExtras.has(key) || ![scope, 'resources'].includes(settingScope(key))) continue;
       if (!input.validity.valid || (input instanceof HTMLInputElement && input.type === 'number' && !input.value.trim())) {
-        input.focus();
+        revealInvalid(input);
         throw new Error('请检查「' + input.getAttribute('aria-label') + '」的取值范围。');
       }
       const p = SOCIALMEDIA_CONFIG_GROUP.schema.properties[key];
@@ -1399,16 +1486,18 @@ export function mount(ctx: WebUiPanelContext, settingsMode = false) {
             ? Number(input.value)
             : input.value;
     }
-    const prefix =
-      scope === 'bilibili'
-        ? 'worlds.socialmedia.focus.'
-        : scope === 'resources'
-          ? undefined
-          : 'worlds.socialmedia.platforms.' + scope + '.focus.';
-    const focusChanged = prefix && [...dirtyExtras].some((k) => k.startsWith(prefix));
-    if (!Object.keys(values).length) return;
+    const hours = hoursDirty ? hourValues() : undefined;
+    if (hours && (!startTime.value || !endTime.value)) {
+      hoursFields.hidden = false;
+      revealInvalid(!startTime.value ? startTime : endTime);
+      throw Error('请填写开始和结束时间。');
+    }
+    const prefix = scope === 'bilibili' ? 'worlds.socialmedia.focus.' : 'worlds.socialmedia.platforms.' + scope + '.focus.';
+    const focusChanged = [...dirtyExtras].some((k) => k.startsWith(prefix));
+    if (!Object.keys(values).length && !hours) return;
     const checkFocus = prefix && focusChanged && (extraInputs.get(prefix + 'enabled') as HTMLInputElement)?.checked && extraInputs.get(prefix + 'account')?.value.trim();
-    await saveConfig('world:socialmedia', values);
+    await saveConfig('world:socialmedia', { ...values, ...hours });
+    if (hours && JSON.stringify(hourValues()) === JSON.stringify(hours)) hoursDirty = false;
     for (const [key, saved] of Object.entries(values)) {
       const input = extraInputs.get(key)!;
       const current = input instanceof HTMLInputElement && input.type === 'checkbox' ? input.checked : input.value;
@@ -1430,16 +1519,35 @@ export function mount(ctx: WebUiPanelContext, settingsMode = false) {
       }
     }
   };
-  button('保存画面设置', () => saveExtras('resources'), resourceSection).classList.add('sm-save-visual');
   resourceSection.append(maintenance);
   function platformSave(id: Exclude<SaveScope, 'resources'>, title: string) {
-    const bar = el('div', undefined, 'sm-platform-savebar'),
-      hint = el('small', '无待保存修改');
+    const bar = el('div', undefined, 'sm-platform-savebar');
+    const hint = el('small', '无待保存修改', 'sm-save-scope');
     hint.setAttribute('role', 'status');
-    hint.setAttribute('aria-live', 'polite');
-    saveHints.set(id, hint);
-    button('保存' + title + '设置', () => saveExtras(id), bar);
-    bar.append(hint, el('small', '预设和权限开关即时生效；其他修改在这里统一保存。'));
+    const message = el('small', '', 'sm-save-result');
+    message.setAttribute('role', 'status');
+    const submit = el('button', '保存' + title + '设置');
+    submit.type = 'button';
+    submit.disabled = true;
+    submit.addEventListener('click', async () => {
+      if (savingSettings) return;
+      savingSettings = true;
+      for (const node of settings.querySelectorAll('.sm-save-result')) node.textContent = '';
+      refreshSaveHints();
+      try {
+        await saveExtras(id);
+        message.dataset.error = 'false';
+        message.textContent = feedback.textContent;
+      } catch (error) {
+        message.dataset.error = 'true';
+        message.textContent = error instanceof Error ? error.message : '保存失败，请检查设置。';
+      } finally {
+        savingSettings = false;
+        refreshSaveHints();
+      }
+    }, { signal: ctx.signal });
+    saveHints.set(id, { hint, submit, title });
+    bar.append(hint, submit, message);
     return bar;
   }
   const saveBilibili = platformSave('bilibili', 'B站'),
@@ -1550,6 +1658,12 @@ export function mount(ctx: WebUiPanelContext, settingsMode = false) {
     for (const node of [...panel.children]) {
       if (node !== heading && node !== save && node !== activity && node !== focus) connection.append(node);
     }
+    const more = el('div', undefined, 'sm-setting-more');
+    more.append(el('h4', '进阶设置'));
+    if (id === 'bilibili') more.append(extraSection);
+    if (id === 'douyin') more.append(douyinLimits);
+    more.append(learningCards.get(id)!);
+    connection.prepend(el('p', '平台开关和公开发言权限即时生效。其他修改请留意底部保存栏。', 'sm-setting-note'));
     const focusPane = el('div');
     focusPane.append(focus);
     if (id === 'bilibili') focusPane.append(ownerReplySection);
@@ -1557,10 +1671,15 @@ export function mount(ctx: WebUiPanelContext, settingsMode = false) {
       ['account', '账号与连接', '登录、权限与通知', connection],
       ['activity', '活跃度', '频率、时段与闲逛', activity],
       ['focus', '特别关注', '主人账号与回评', focusPane],
-      ['visual', '画面设置', '本站画面与全局预算', visual],
+      ['visual', '画面设置', '本站与全局用量', visual],
+      ['more', '进阶设置', id === 'bilibili' || id === 'douyin' ? '额度与语料' : '语料学习', more],
     ] as const;
     const controls = new Map<string, HTMLButtonElement>();
     const choose = (key: string) => {
+      if (!groups.some(([name]) => name === key)) key = 'account';
+      if (key === 'focus') focus.open = true;
+      if (key === 'activity') roamCards.get(id)!.open = true;
+      if (key === 'more' && more.children.length === 2) learningCards.get(id)!.open = true;
       for (const [name,,, pane] of groups) {
         pane.hidden = name !== key;
         controls.get(name)!.setAttribute('aria-pressed', String(name === key));
@@ -1573,12 +1692,9 @@ export function mount(ctx: WebUiPanelContext, settingsMode = false) {
       choice.append(el('strong', label), el('small', description));
       choice.setAttribute('aria-label', label);
       pane.id = (settingsMode ? 'sm-' : 'sm-detached-') + id + '-' + key;
+      pane.dataset.settingPane = key;
       choice.setAttribute('aria-controls', pane.id);
-      choice.addEventListener('click', () => {
-        choose(key);
-        if (key === 'focus') focus.open = true;
-        if (key === 'activity') roamCards.get(id)!.open = true;
-      }, { signal: ctx.signal });
+      choice.addEventListener('click', () => choose(key), { signal: ctx.signal });
       controls.set(key, choice);
       navigation.append(choice);
     }
@@ -1654,22 +1770,128 @@ export function mount(ctx: WebUiPanelContext, settingsMode = false) {
       experiments.element.querySelector('.sm-experiment-body')!.prepend(lab);
     } else platformTabs.append(tab);
   }
+  settings.addEventListener('input', () => {
+    for (const node of settings.querySelectorAll('.sm-save-result')) node.textContent = '';
+  }, { signal: ctx.signal });
   const remembered = ctx.memo?.get<string>('settings-platform', 'bilibili');
   selectPlatform(platformButtons.has(remembered ?? '') ? remembered! : 'bilibili');
   const layoutLinks = el('div', undefined, 'sm-layout-links');
-  layoutLinks.append(el('h3', '平台'));
+  layoutLinks.append(el('h3', '平台'), el('small', '首次使用可先连接账号，再设置特别关注和活跃度。', 'sm-setting-note'));
   const platformColumn = el('div', undefined, 'sm-primary');
   platformColumn.append(layoutLinks, platformTabs, ...platformPanels.map(([, , panel]) => panel));
   settings.append(platformColumn);
   ctx.guardLeave?.(() => (dirtyExtras.size || hoursDirty ? '还有未保存的设置，离开将放弃这些修改。' : null));
-  const overview = el('div', undefined, 'sm-overview');
-  const metrics = new Map<string, HTMLElement>();
-  for (const label of ['待回应', '已发出', '今日闲逛']) {
-    const card = el('div', undefined, 'sm-metric'),
-      value = el('strong', '—');
-    card.append(el('span', label), value);
-    overview.append(card);
-    metrics.set(label, value);
+  const overview = el('section', undefined, 'sm-pulse');
+  const headline = el('div', undefined, 'sm-pulse-head');
+  const pulseNote = el('span', '', 'sm-muted');
+  const period = el('select');
+  period.setAttribute('aria-label', '统计与记录时间范围');
+  for (const [value, label] of [
+    ['0', '已加载的全部记录'],
+    ['1', '近 24 小时'],
+    ['7', '近 7 天'],
+  ]) {
+    const opt = el('option', label);
+    opt.value = value;
+    period.append(opt);
+  }
+  period.onchange = () => selectRoute(routeSelect.value);
+  headline.append(el('h3', '互动概况'), pulseNote, period);
+  const routes = el('div', undefined, 'sm-routes');
+  const counters = el('div', undefined, 'sm-counters');
+  const hints = el('p', '', 'sm-route-help');
+  overview.append(headline, counters, routes, hints);
+  const names: Record<string, string> = {
+    bilibili: '哔哩哔哩',
+    douyin: '抖音',
+    tieba: '百度贴吧',
+    xiaohongshu: '小红书',
+  };
+  const routeSelect = el('select');
+  routeSelect.setAttribute('aria-label', '筛选平台');
+  for (const [id, name] of [['', '全部平台'], ...Object.entries(names)]) {
+    const opt = el('option', name);
+    opt.value = id;
+    routeSelect.append(opt);
+  }
+  function selectRoute(id: string) {
+    routeSelect.value = id;
+    workPage = 0;
+    entryPages.clear();
+    if (lastState) renderTimeline(lastState, true);
+  }
+  routeSelect.onchange = () => selectRoute(routeSelect.value);
+  const countsByFilter = new Map<InteractionFilter, HTMLElement>();
+  const routeCards = new Map<string, HTMLButtonElement>();
+  function showOverview(state: Snapshot) {
+    const active = state.roaming?.active;
+    const live =
+      active?.status === 'active'
+        ? (names[active.platform ?? ''] ?? '') +
+          '闲逛中 · 已读 ' +
+          (active.totalVideos ?? active.videos.length) +
+          ' 个作品'
+        : active?.status === 'offered'
+          ? '等待选择闲逛内容'
+          : '';
+    pulseNote.textContent =
+      (live ? live + ' · ' : '') +
+      (state.activeHours?.open === false
+        ? '休息时段'
+        : !state.roaming?.enabled
+          ? '闲逛已关闭'
+          : '今日闲逛 ' + state.roaming.usedToday + ' 轮');
+    const warnings: string[] = [];
+    for (const id of Object.keys(names)) {
+      const p = state.platforms.find((x) => x.id === id);
+      let card = routeCards.get(id);
+      if (!p?.enabled) {
+        if (card) card.hidden = true;
+        continue;
+      }
+      if (!card) {
+        card = el('button');
+        card.type = 'button';
+        card.dataset.platform = id;
+        card.onclick = () => selectRoute(routeSelect.value === id ? '' : id);
+        routeCards.set(id, card);
+        routes.append(card);
+      }
+      card.hidden = false;
+      const paused = id === 'douyin' && state.douyin?.verification?.paused;
+      const focus = state.focusPlatforms?.[id];
+      const focusError = focus?.enabled && focus.check?.error;
+      const trouble = paused
+        ? '需人工验证'
+        : p.error
+          ? '检查异常'
+          : focusError
+            ? '关注检查未完成'
+            : '';
+      if (paused)
+        warnings.push('抖音已暂停。到「配置 → 抖音 → 账号与连接」处理人工验证，再检查后台。');
+      else if (p.error) warnings.push(names[id] + ' · ' + p.error);
+      else if (focusError)
+        warnings.push(
+          names[id] + '特别关注 · 上次检查 ' + prettyTime(focus!.check!.at) + ' · ' + focusError,
+        );
+      const status = trouble || (p.account ? '账号已连接' : '账号待核对');
+      card.dataset.warn = String(!!trouble);
+      card.title = '筛选' + names[id] + '记录，再点一次取消';
+      const line = [
+        p.account?.name,
+        p.posting ? '允许发言' : '仅阅读',
+        p.lastPollAt ? '最近轮询 ' + prettyTime(p.lastPollAt) : '',
+      ]
+        .filter(Boolean)
+        .join(' · ');
+      if (card.dataset.label !== status + line) {
+        card.dataset.label = status + line;
+        card.replaceChildren(el('strong', names[id]), el('span', status), el('small', line));
+      }
+    }
+    hints.hidden = !warnings.length;
+    hints.textContent = warnings.join('  ');
   }
   const feed = el('section', undefined, 'sm-feed');
   const feedHeading = el('div', undefined, 'sm-feed-heading');
@@ -1690,11 +1912,17 @@ export function mount(ctx: WebUiPanelContext, settingsMode = false) {
     ['pending', '待回应'],
     ['sent', '已发出'],
     ['roam', '闲逛'],
+    ['public', '访客可见'],
+    ['verify', '公开待核验'],
+    ['private', '仅自己可见'],
+    ['failed', '未发出'],
+    ['unknown', '结果不明'],
   ] as const) {
     const b = button(
       label,
       async () => {
         activeFilter = key;
+        entryPages.clear();
         workPage = 0;
         lastDigest = '';
         if (lastState) renderTimeline(lastState, true);
@@ -1703,10 +1931,18 @@ export function mount(ctx: WebUiPanelContext, settingsMode = false) {
     );
     b.setAttribute('aria-pressed', String(key === 'all'));
     filterButtons.set(key, b);
+    if (!['all', 'sent', 'roam'].includes(key)) {
+      const n = el('strong', '—');
+      countsByFilter.set(key, n);
+      b.setAttribute('aria-label', label);
+      b.dataset.kind = key;
+      b.replaceChildren(el('span', label), n);
+      counters.append(b);
+    }
   }
   const search = el('input');
   search.type = 'search';
-  search.placeholder = '搜索视频、原评论或我的发言';
+  search.placeholder = '搜索作品、原评论或我的发言';
   search.setAttribute('aria-label', '搜索互动');
   search.addEventListener(
     'input',
@@ -1749,7 +1985,15 @@ export function mount(ctx: WebUiPanelContext, settingsMode = false) {
     feedToolbar,
   );
   newest.hidden = true;
-  feedToolbar.prepend(filters, search, order);
+  const filterNote = el('p', '', 'sm-filter-note');
+  const resetFilter = el('button', '重置筛选');
+  resetFilter.type = 'button';
+  resetFilter.onclick = () => {
+    search.value = '';
+    routeSelect.value = '';
+    filterButtons.get('all')!.click();
+  };
+  feedToolbar.prepend(filters, routeSelect, search, order, resetFilter, filterNote);
   const timeline = el('div', undefined, 'sm-list sm-timeline');
   const loadingRecords = el('p', '正在读取互动记录…', 'sm-empty');
   loadingRecords.setAttribute('role', 'status');
@@ -1793,24 +2037,7 @@ export function mount(ctx: WebUiPanelContext, settingsMode = false) {
   const workPager = el('nav', undefined, 'sm-toolbar sm-pagination sm-work-pager');
   workPager.setAttribute('aria-label', '作品分页');
   if (!settingsMode) feed.append(feedHeading, feedToolbar, workPager, timeline);
-  const focusPanel = focusView(async () => {
-    await perform(async () => {
-      await ctx.invoke('focusRefresh');
-      await refresh();
-    });
-  }, ctx.signal);
-  const douyinFocusPanel = focusView(
-    async () => {
-      await perform(async () => {
-        await ctx.invoke('focusRefresh', ['douyin']);
-        await refresh();
-      });
-    },
-    ctx.signal,
-    '抖音特别关注',
-    'douyin',
-  );
-  const groupRecords = fold('抖音群 · 对话记录', 'sm-focus-card sm-group-records');
+  const groupRecords = fold('群聊记录', 'sm-focus-card sm-group-records');
   groupRecords.open = true;
   groupRecords.dataset.platform = 'douyin';
   const groupRecordBody = el('div');
@@ -1984,14 +2211,87 @@ export function mount(ctx: WebUiPanelContext, settingsMode = false) {
         scroller.scrollTop = oldTop + restored.getBoundingClientRect().top - anchor.offset;
     }
   }
-  const dynamicRecords = fold('B站动态 · 最近读过', 'sm-focus-card');
+  const dynamicRecords = fold('最近读过的动态', 'sm-focus-card');
   dynamicRecords.dataset.platform = 'bilibili';
   const dynamicBody = el('div', undefined, 'sm-focus-body');
-  const dynamicPosts = fold('B站动态 · 发布记录', 'sm-focus-card');
+  const dynamicPosts = fold('动态发布记录', 'sm-focus-card');
   dynamicPosts.dataset.platform = 'bilibili';
   const dynamicPostBody = el('div', undefined, 'sm-focus-body');
   dynamicPosts.append(dynamicPostBody);
   dynamicRecords.append(dynamicBody);
+
+  const mentionCard = fold('主动 @ 主人', 'sm-focus-card sm-mention-card');
+  const mentionBody = el('div', undefined, 'sm-focus-body');
+  mentionCard.append(mentionBody);
+  let mentionDigest = '';
+  function renderMentions(state: Snapshot, focus?: FocusSnapshot) {
+    const data = state.biliMentions;
+    const cfg = state.config;
+    const enabled = !!cfg?.focus.allowMentions;
+    const platform = state.platforms.find(p => p.id === 'bilibili');
+    const transport = state.publishing?.transport ?? cfg?.platforms.bilibili.posting.transport;
+    const dynamic = !!state.dynamics?.allowPublishing;
+    const reason = !platform?.enabled ? '平台未开启' : !enabled ? '未开启'
+      : !focus?.enabled ? '特别关注未开启' : !focus.binding ? '主人账号待核对' : '';
+    const digest = JSON.stringify([data, reason, transport, platform?.posting, dynamic]);
+    if (digest === mentionDigest) return;
+    mentionDigest = digest;
+    const quota = data?.usedToday == null ? '今日用量待核对' : '今日 ' + data.usedToday + ' / ' + data.limit + ' 次';
+    mentionCard.querySelector('summary')!.textContent = '主动 @ 主人 · ' + (reason ? reason + ' · ' : '') + quota;
+    const comment = !platform?.posting ? '评论发言已关闭'
+      : transport === 'api' ? '接口评论支持主动 @' : '网页评论须在官网选中主人才能 @';
+    mentionBody.replaceChildren(
+      el('p', comment + '，' + (dynamic ? '文字动态支持主动 @。' : '动态发布已关闭。')),
+      el('p', '评论和动态共用此额度。主人 @ 我时的回复另计。平台受理后，通知是否送达仍以对方账号为准。', 'sm-muted'),
+    );
+    if (data?.usedToday == null) mentionBody.append(el('p', '核对登录账号后可查看最近记录。', 'sm-muted'));
+    else if (!data.recent.length) mentionBody.append(el('p', '当前账号暂无主动 @ 记录。', 'sm-muted'));
+    else {
+      const labels: Record<string, string> = { sent: '已受理', rejected: '未发出', unknown: '结果待核实', sending: '正在提交' };
+      mentionBody.append(el('h5', '最近主动 @'));
+      for (const r of data.recent.slice(0, 3)) {
+        const item = el('article', undefined, 'sm-entry');
+        item.append(
+          el('small', [prettyTime(r.at), r.kind === 'dynamic' ? '动态' : '评论', labels[r.status] ?? '待核实'].join(' · ')),
+          el('p', '@' + r.name + ' ' + r.text),
+        );
+        link('打开原文', r.url, item);
+        mentionBody.append(item);
+      }
+    }
+  }
+
+  // Keep the original details nodes mounted across filtering and polling.
+  const railEmpty = el('p', '暂无关注或动态记录。', 'sm-muted');
+  const activityGroupsByPlatform = Object.entries(names).map(([id, name]) => {
+    const section = el('section', undefined, 'sm-activity-group');
+    section.dataset.platform = id;
+    section.setAttribute('aria-label', name + '关注与动态');
+    const focus = focusView(async () => {
+      await perform(async () => {
+        await ctx.invoke('focusRefresh', [id]);
+        await refresh();
+      });
+    }, ctx.signal, '特别关注', id);
+    const empty = el('p', '', 'sm-muted');
+    section.append(el('h4', name), focus.element);
+    if (id === 'bilibili') section.append(mentionCard, dynamicRecords, dynamicPosts);
+    if (id === 'douyin') section.append(groupRecords);
+    section.append(empty);
+    return { id, section, focus, empty };
+  });
+  function filterActivity(state: Snapshot) {
+    let visible = false;
+    for (const { id, section, empty } of activityGroupsByPlatform) {
+      const enabled = state.platforms.some(p => p.id === id && p.enabled);
+      const hasRecords = !!section.querySelector(':scope > details:not([hidden])');
+      empty.hidden = hasRecords;
+      empty.textContent = enabled ? '暂无关注记录。' : '平台未启用，暂无关注记录。';
+      section.hidden = routeSelect.value ? routeSelect.value !== id : !enabled && !hasRecords;
+      if (!section.hidden) visible = true;
+    }
+    railEmpty.hidden = visible;
+  }
   root.append(header, alert);
   if (settingsMode) {
     platformColumn.append(capabilities);
@@ -2000,18 +2300,13 @@ export function mount(ctx: WebUiPanelContext, settingsMode = false) {
     const layout = el('div', undefined, 'sm-record-layout');
     const side = el('aside', undefined, 'sm-rail sm-activity');
     side.append(
-      el('h3', '互动概况'),
-      overview,
-      summary,
-      focusPanel.element,
-      douyinFocusPanel.element,
-      groupRecords,
-      dynamicRecords,
-      dynamicPosts,
+      el('h3', '关注与动态'),
+      ...activityGroupsByPlatform.map(group => group.section),
+      railEmpty,
       capabilities,
     );
     layout.append(feed, side);
-    root.append(layout);
+    root.append(overview,layout);
   }
   let archivedRecords: Snapshot['outbox'] = [],
     archiveOffset = 0;
@@ -2037,13 +2332,22 @@ export function mount(ctx: WebUiPanelContext, settingsMode = false) {
     a.rel = 'noopener noreferrer';
     parent.append(a);
   }
+  let grouped: ReturnType<typeof buildInteractions> = [];
+  let groupedRevision: string | undefined;
+  let groupedArchive = -1;
   function renderTimeline(state: Snapshot, reset = false) {
     lastState = state;
+    showOverview(state);
+    filterActivity(state);
+    for(const [id,card] of routeCards)card.setAttribute('aria-pressed',String(id===routeSelect.value));
     for (const [key, b] of filterButtons)
       b.setAttribute('aria-pressed', String(activeFilter === key));
+    const minutes=Number(period.value)*1440;
+    const since=minutes?(Math.floor(Date.now()/60000)-minutes)*60000:0;
     const digest = JSON.stringify([
+      since,
       state.recordsRevision ?? [state.inbox, state.outbox, state.videos, state.comments],
-      archiveOffset,
+      archiveOffset,routeSelect.value,
       activeFilter,
       search.value,
       order.value,
@@ -2077,8 +2381,45 @@ export function mount(ctx: WebUiPanelContext, settingsMode = false) {
         (n) => n.dataset.keepKey,
       ),
     );
-    const all = buildInteractions(state.inbox, state.outbox, state.videos, state.comments),
-      groups = filterInteractions(all, activeFilter, search.value);
+    if(!state.recordsRevision || groupedRevision!==state.recordsRevision || groupedArchive!==archiveOffset){
+      grouped=buildInteractions(state.inbox,state.outbox,state.videos,state.comments);
+      groupedRevision=state.recordsRevision;groupedArchive=archiveOffset;
+    }
+    const selectedGroups = routeSelect.value
+      ? grouped.filter((g) => g.platform === routeSelect.value)
+      : grouped;
+    const all = since
+      ? selectedGroups.flatMap((g) => {
+          const threads = g.threads
+            .map((t) => ({ ...t, entries: t.entries.filter((e) => e.at >= since) }))
+            .filter((t) => t.entries.length);
+          return threads.length ? [{ ...g, threads }] : [];
+        })
+      : selectedGroups;
+    const totals = new Map<string, number>();
+    for (const g of all)
+      for (const t of g.threads)
+        for (const e of t.entries) {
+          const key = e.pending ? 'pending' : e.record && deliveryGroup(e.record);
+          if (key) totals.set(key, (totals.get(key) ?? 0) + 1);
+        }
+    for (const [key, n] of countsByFilter) {
+      n.textContent = String(totals.get(key) ?? 0);
+      filterButtons.get(key)?.setAttribute('aria-description', n.textContent + ' 条，点击筛选');
+    }
+    const notes: Partial<Record<InteractionFilter, string>> = {
+      pending: '待回应 · 等待小鱼判断是否接话',
+      public: '访客可见 · 曾在访客视角读到',
+      verify: '公开待核验 · 已提交，尚未确认别人能看到。请勿重复发送。',
+      private: '仅自己可见 · 平台返回了可见性限制',
+      failed: '未发出 · 展开查看当次原因，重试前请检查是否已有后续回复。',
+      unknown: '结果不明 · 先核对原楼层，再登记结果。不会自动重发。',
+      sent: '已发出包含公开待核验和仅自己可见的记录。',
+    };
+    filterNote.textContent = notes[activeFilter] ?? '';
+    filterNote.hidden = !filterNote.textContent;
+    resetFilter.hidden = activeFilter === 'all' && !routeSelect.value && !search.value;
+    const groups = filterInteractions(all, activeFilter, search.value);
     if (order.value === 'oldest') groups.reverse();
     if (!reset && (workPage > 0 || !nearEdge) && stableWorkKeys.length) {
       const positions = new Map(stableWorkKeys.map((key, index) => [key, index]));
@@ -2131,7 +2472,7 @@ export function mount(ctx: WebUiPanelContext, settingsMode = false) {
       section.addEventListener(
         'toggle',
         () => {
-          if (!section.isConnected) return;
+          if (ctx.signal.aborted || !section.isConnected) return;
           if (section.open) drawBody();
           else {
             for (const n of body?.querySelectorAll<HTMLDetailsElement>('details[open]') ?? [])
@@ -2145,16 +2486,23 @@ export function mount(ctx: WebUiPanelContext, settingsMode = false) {
             ctx.memo?.set('expanded-videos', [...expanded]);
           }
         },
-        { signal: ctx.signal },
       );
       const head = el('summary', undefined, 'sm-video-header');
       head.dataset.anchor = 'video:' + group.key;
-      const entries = group.threads.flatMap((t) => t.entries),
-        sent = entries.filter((e) => e.direction === 'outgoing').length,
-        waiting = entries.filter((e) => e.pending).length;
+      const entries = group.threads.flatMap((t) => t.entries);
+      const counts = { sent: 0, rejected: 0, unknown: 0, sending: 0 };
+      for (const entry of entries) if (entry.record) counts[entry.record.status]++;
+      const waiting = entries.filter(e => e.pending).length;
+      const summary = [
+        counts.sent + ' 条已发出',
+        counts.rejected && counts.rejected + ' 条未发出',
+        counts.unknown && counts.unknown + ' 条发送待核对',
+        counts.sending && counts.sending + ' 条发送中',
+        waiting && waiting + ' 条待回应',
+      ].filter(Boolean).join(' · ');
       head.setAttribute(
         'aria-label',
-        group.video.title + '，' + sent + '条发言' + (waiting ? '，' + waiting + '条待回应' : ''),
+        group.video.title + '，' + summary,
       );
       const title = el('div');
       title.append(
@@ -2166,13 +2514,24 @@ export function mount(ctx: WebUiPanelContext, settingsMode = false) {
                 ? '哔哩哔哩'
                 : group.platform === 'tieba' ? '百度贴吧' : group.platform === 'xiaohongshu' ? '小红书' : group.platform) +
             ' · ' +
-            sent +
-            ' 条发言' +
-            (waiting ? ' · ' + waiting + ' 条待回应' : ''),
+            summary,
           'sm-eyebrow sm-platform-label',
         ),
         el('h4', group.video.title),
       );
+      const latest = entries.filter((e) => matchesEntry(e, activeFilter)).sort((a, b) => b.at - a.at)[0];
+      if (latest?.record) {
+        const k = deliveryGroup(latest.record);
+        const note = el(
+          'small',
+          '最近 · ' +
+            latest.status +
+            (k === 'failed' && latest.record.detail ? ' · ' + latest.record.detail : ''),
+          'sm-outcome',
+        );
+        note.dataset.kind = k ?? '';
+        title.append(note);
+      }
       if (group.video.author) title.append(el('small', group.video.author));
       const side = el('span', undefined, 'sm-video-side');
       side.append(el('time', prettyTime(group.latestAt)), el('span', '展开对话', 'sm-open-label'));
@@ -2193,14 +2552,14 @@ export function mount(ctx: WebUiPanelContext, settingsMode = false) {
           [...entries]
             .sort(
               (a, b) =>
-                (activeFilter === 'pending' ? Number(b.pending) - Number(a.pending) : 0) ||
+                (Number(matchesEntry(b,activeFilter))-Number(matchesEntry(a,activeFilter))) ||
                 (order.value === 'oldest' ? a.at - b.at : b.at - a.at),
             )
             .slice(entryPage * 40, (entryPage + 1) * 40)
             .map((e) => e.id),
         );
         const open = el('div', undefined, 'sm-video-tools');
-        link('打开视频 ↗', group.video.url, open);
+        link(group.platform==='tieba'?'打开原帖 ↗':group.platform==='xiaohongshu'?'打开笔记 ↗':'打开作品 ↗', group.video.url, open);
         body.append(open);
         const threads = order.value === 'oldest' ? [...group.threads].reverse() : group.threads;
         for (const thread of threads) {
@@ -2228,8 +2587,9 @@ export function mount(ctx: WebUiPanelContext, settingsMode = false) {
                         : ''),
               ),
             );
+            if(e.record?.status==='unknown')tags.append(el('span','请核对原楼，勿重发','sm-tag sm-tag-note'));
             if (e.inbox?.retryAt && Date.parse(e.inbox.retryAt) > Date.now()) {
-              const tag = el('span', '稍后考虑', 'sm-tag sm-tag-quiet');
+              const tag = el('span', '最早 '+prettyTime(e.inbox.retryAt)+' 再考虑', 'sm-tag sm-tag-quiet');
               tag.title = prettyTime(e.inbox.retryAt) + '后再考虑';
               tags.append(tag);
             }
@@ -2239,7 +2599,7 @@ export function mount(ctx: WebUiPanelContext, settingsMode = false) {
             meta.append(tags, when);
             card.append(
               meta,
-              el('strong', e.direction === 'incoming' ? e.author : '我的发言', 'sm-speaker'),
+              el('strong', e.direction === 'incoming' ? e.author : e.record?.status === 'rejected' ? '拟发内容' : '我的发言', 'sm-speaker'),
             );
             if (
               e.quote?.text &&
@@ -2271,13 +2631,14 @@ export function mount(ctx: WebUiPanelContext, settingsMode = false) {
                 () => {
                   more.textContent = body.open ? '收起正文' : '展开全文';
                 },
-                { signal: ctx.signal },
               );
               card.append(body);
             } else card.append(el('p', e.text, 'sm-body'));
+            if (e.record?.status === 'rejected' && e.record.detail)
+              card.append(el('p', '未发出原因：' + e.record.detail, 'sm-muted'));
             const actions = el('div', undefined, 'sm-event-actions');
             link(
-              e.record && !e.record.receiptId ? '查看原楼层 ↗' : '定位这条评论 ↗',
+              (group.platform === 'tieba' || (e.record && !e.record.receiptId)) ? '查看原楼层 ↗' : '定位这条评论 ↗',
               e.url,
               actions,
             );
@@ -2321,16 +2682,41 @@ export function mount(ctx: WebUiPanelContext, settingsMode = false) {
               detail.dataset.keepKey = e.id;
               detail.open = opened.has(e.id);
               detail.append(el('summary', '回执与发言前整理'));
-              if (r.preparation) {
+              if ('deferredPreparation' in r && r.deferredPreparation) {
+                const body = el('div', undefined, 'sm-muted');
+                detail.append(body);
+                let loaded = false;
+                const load = async () => {
+                  if (!detail.open || loaded || ctx.signal.aborted) return;
+                  loaded = true;
+                  body.textContent = '正在读取整理记录…';
+                  try {
+                    const prep = await ctx.invoke<{
+                      purpose: string;
+                      reason?: string;
+                      advice: string[];
+                      observation?: string;
+                    } | null>('preparation', [r.id]);
+                    body.replaceChildren(
+                      ...(prep ? [prep.purpose, prep.reason, ...prep.advice, prep.observation] : ['暂无整理记录'])
+                        .filter(Boolean)
+                        .map((t) => el('p', t)),
+                    );
+                  } catch {
+                    loaded = false;
+                    body.textContent = '读取失败，收起后重新展开可重试。';
+                  }
+                };
+                detail.ontoggle = () => void load();
+                if (detail.open) void load();
+              } else if (r.preparation) {
                 detail.append(el('p', '发言目的：' + r.preparation.purpose));
-                if (r.preparation.judgment)
-                  detail.append(el('p', r.preparation.judgment.reason, 'sm-muted'));
-                for (const advice of r.preparation.advice)
-                  detail.append(el('p', advice, 'sm-muted'));
+                if (r.preparation.judgment) detail.append(el('p', r.preparation.judgment.reason, 'sm-muted'));
+                for (const advice of r.preparation.advice) detail.append(el('p', advice, 'sm-muted'));
                 if (r.preparation.video?.observation)
                   detail.append(el('p', r.preparation.video.observation, 'sm-muted'));
               }
-              if (r.detail) detail.append(el('p', r.detail, 'sm-muted'));
+              if (r.detail && r.status !== 'rejected') detail.append(el('p', r.detail, 'sm-muted'));
               if (r.visibility)
                 detail.append(
                   el('p', r.visibility.detail, 'sm-muted'),
@@ -2387,6 +2773,7 @@ export function mount(ctx: WebUiPanelContext, settingsMode = false) {
       const journal = el('section', undefined, 'sm-reading-notes');
       journal.append(el('h4', '最近读到的东西'));
       for (const r of state.roaming.recent) {
+        if((routeSelect.value && r.platform!==routeSelect.value)||Date.parse(r.createdAt)<since)continue;
         const entry = el('article');
         entry.append(
           el('small', prettyTime(r.createdAt)),
@@ -2403,7 +2790,7 @@ export function mount(ctx: WebUiPanelContext, settingsMode = false) {
         for (const v of r.videos) link(v.title, v.url, entry);
         journal.append(entry);
       }
-      timeline.append(journal);
+      if(journal.childElementCount>1)timeline.append(journal);
     }
     if (!timeline.childElementCount)
       timeline.append(
@@ -2417,7 +2804,7 @@ export function mount(ctx: WebUiPanelContext, settingsMode = false) {
                 ? '还没有已发出的评论。'
                 : activeFilter === 'roam'
                   ? '有空闲逛后，见闻和发言会留在这里。'
-                  : '收到的评论与自己的发言，都会按视频和楼层留在这里。',
+                  : activeFilter==='all'?'收到的评论和发言会按作品与楼层显示。':'当前范围没有这类记录。',
           'sm-empty',
         ),
       );
@@ -2443,7 +2830,7 @@ export function mount(ctx: WebUiPanelContext, settingsMode = false) {
         alert.hidden = false;
       }
     } finally {
-      if (b) b.disabled = b === hoursSave && !hoursDirty;
+      if (b) b.disabled = false;
     }
   }
   function render(state: Snapshot) {
@@ -2509,8 +2896,15 @@ export function mount(ctx: WebUiPanelContext, settingsMode = false) {
     const dyFocus = state.focusPlatforms?.douyin;
     const biliOwnerCount = p?.publishing?.ownerCommentsToday;
     const dyOwnerCount = dy?.publishing?.ownerCommentsToday;
-    focusPanel.render(biliFocus, p?.enabled ?? true, biliOwnerCount);
-    douyinFocusPanel.render(dyFocus, dy?.enabled ?? true, dyOwnerCount);
+    if (!settingsMode) {
+      mentionCard.hidden = !p?.enabled && !state.biliMentions?.recent.length;
+      renderMentions(state, biliFocus);
+      for (const { id, focus } of activityGroupsByPlatform) {
+        const platform = state.platforms.find(entry => entry.id === id);
+        focus.render(id === 'bilibili' ? biliFocus : state.focusPlatforms?.[id],
+          platform?.enabled ?? false, platform?.publishing?.ownerCommentsToday);
+      }
+    }
     for (const [node, focus, platformEnabled, ownerCount] of [
       [biliFocusStatus, biliFocus, p?.enabled ?? true, biliOwnerCount],
       [douyinFocusStatus, dyFocus, dy?.enabled ?? true, dyOwnerCount],
@@ -2600,7 +2994,7 @@ export function mount(ctx: WebUiPanelContext, settingsMode = false) {
       startTime.value = hours.start;
       endTime.value = hours.end;
       hoursFields.hidden = !hours.enabled;
-      hoursSave.disabled = true;
+
     }
     hoursBadge.textContent = hours.enabled && hours.start !== hours.end ? hours.start + '–' + hours.end : '全天';
     hoursStatus.textContent = (hours.enabled && hours.start !== hours.end
@@ -2632,10 +3026,6 @@ export function mount(ctx: WebUiPanelContext, settingsMode = false) {
       chip.dataset.platform = id;
       roamPlatformStates.append(chip);
     }
-    summary.textContent = `${p?.account ? 'B站已连接' : p?.enabled ? 'B站待连接' : 'B站未启用'} · ${p?.account?.name ?? (state.credentialSaved ? '已保存登录' : '尚未登录')}${p?.lastPollAt ? ' · 最近同步 ' + prettyTime(p.lastPollAt) : ''}`;
-    summary.textContent += dy?.enabled
-      ? ' · 抖音' + (dy.account ? '已登录 · ' + dy.account.name : '已启用')
-      : '';
     connectionSummary.textContent = p?.account
       ? '已登录 ' + p.account.name + (p.lastPollAt ? ' · 最近同步 ' + prettyTime(p.lastPollAt) : '')
       : p?.enabled
@@ -2663,12 +3053,6 @@ export function mount(ctx: WebUiPanelContext, settingsMode = false) {
       alert.textContent = error;
       alert.hidden = false;
     }
-    metrics.get('待回应')!.textContent = String(state.pending);
-    metrics.get('已发出')!.textContent = String(
-      state.stats?.sent ?? state.outbox.filter((r) => r.status === 'sent').length,
-    );
-
-    metrics.get('今日闲逛')!.textContent = r ? r.usedToday + '轮' : '—';
     const rsrc = state.resources;
     if (rsrc) {
       const mb = (n: number) => (n / 1048576).toFixed(1) + 'MB';
@@ -2719,7 +3103,7 @@ export function mount(ctx: WebUiPanelContext, settingsMode = false) {
     refreshing = true;
     try {
       const s = await ctx.invoke<Omit<Snapshot, keyof Records> & Partial<Records>>(
-        'status', ['compact', recordsRevision ?? null],
+        'status', ['compact', recordsRevision ?? null, 'lazy'],
       );
       if (ctx.signal.aborted) return;
       if (s.inbox && s.outbox) {

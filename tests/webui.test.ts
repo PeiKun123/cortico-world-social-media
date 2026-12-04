@@ -63,6 +63,27 @@ describe('operator desk', () => {
   });
 });
 
+it('shows the reason for an unsent Tieba reply without opening its receipt', async () => {
+  const root = document.createElement('div');
+  document.body.append(root);
+  const controller = new AbortController();
+  const target = { oid: '111', root: '12', parent: '12', type: 4 };
+  const record = { id: 'out1', platform: 'tieba', target, createdAt: new Date().toISOString(),
+    status: 'rejected', text: '打算回复的话', detail: '官网未能唯一核对原楼层编号；未提交。' };
+  mount({ root, signal: controller.signal, interval: () => ({ dispose() {} }),
+    invoke: async () => ({ platforms: [], inbox: [], outbox: [record], pending: 0, unknown: 0 }),
+  } as unknown as WebUiPanelContext);
+  try {
+    await new Promise(r => setTimeout(r, 0));
+    expect(root.querySelector('.sm-video-header')?.textContent).toContain('0 条已发出 · 1 条未发出');
+    await expandWorks(root);
+    const card = root.querySelector('.sm-event')!;
+    expect(card.querySelector('.sm-speaker')?.textContent).toBe('拟发内容');
+    expect(card.querySelector(':scope > .sm-muted')?.textContent).toContain(record.detail);
+    expect(card.querySelector('a')?.href).toBe('https://tieba.baidu.com/p/111?pid=12#12');
+  } finally { controller.abort(); root.remove(); }
+});
+
 it('keeps self-only receipts without routine recheck controls', async () => {
   const root = document.createElement('div');
   document.body.append(root);
@@ -114,7 +135,7 @@ it('keeps self-only receipts without routine recheck controls', async () => {
   root.remove();
 });
 
-it('saves overnight activity hours together and preserves the draft during refresh', async () => {
+it('saves shared hours and media together while preserving another platform draft across refreshes', async () => {
   const root = document.createElement('div'), controller = new AbortController();
   const polls: Array<() => void> = [], changes: Array<Record<string, unknown>> = [];
   const state = { credentialSaved: false, pending: 0, unknown: 0, platforms: [], inbox: [], outbox: [], config: structuredClone(SOCIALMEDIA_DEFAULTS) };
@@ -150,11 +171,24 @@ it('saves overnight activity hours together and preserves the draft during refre
     expect(risk.textContent).toContain('被限制发言');
     expect(panel.querySelector('input[aria-describedby="' + risk.id + '"]')).not.toBeNull();
     expect(fields[0].value).toBe('22:00');
-    section.querySelector('button')!.click();
+    const save = panel.querySelector<HTMLButtonElement>('.sm-platform-savebar button')!;
+    expect(save.textContent).toBe('保存时段');
+    const other = root.querySelector<HTMLInputElement>('[aria-label="网页加载等待上限（秒）"]')!;
+    other.value = '90';
+    other.dispatchEvent(new Event('input', { bubbles: true }));
+    const frames = root.querySelector<HTMLInputElement>('[aria-label="每次最多抽几帧视频"]')!;
+    frames.value = '7';
+    frames.dispatchEvent(new Event('input', { bubbles: true }));
+    expect(save.textContent).toBe('保存这些修改');
+    save.click();
     await vi.waitFor(() => expect(changes).toEqual([{
       'worlds.socialmedia.activeHours.enabled': true, 'worlds.socialmedia.activeHours.start': '22:00',
       'worlds.socialmedia.activeHours.end': '07:30',
+      'worlds.socialmedia.media.maxVideoFrames': 7,
     }]));
+    await vi.waitFor(() => expect(save.disabled).toBe(true));
+    expect(other.value).toBe('90');
+    expect(root.querySelector('[role="tab"][data-platform="douyin"]')?.getAttribute('data-edited')).toBe('true');
   } finally { controller.abort(); root.remove(); }
 });
 
@@ -1568,6 +1602,71 @@ it('puts a direct verification action beside a logged-in Douyin account and chec
     expect(panel.textContent).toContain('后台尚未恢复');
   } finally {
     c.abort();
+    root.remove();
+  }
+});
+
+it('separates uncertain delivery from uncertain visibility, filters platforms and loads notes only on expansion', async () => {
+  const root = document.createElement('div');
+  document.body.append(root);
+  const controller = new AbortController();
+  const outbox = ['unknown', 'sent', 'rejected', 'sent', 'sent'].map((status, i) => ({
+    id: String(i),
+    status,
+    platform: i === 0 ? 'douyin' : 'bilibili',
+    createdAt: new Date().toISOString(),
+    text: '内容' + i,
+    target: { type: 1, oid: String(i + 1), root: '0', parent: '0' },
+    deferredPreparation: true,
+    visibility:
+      i > 2
+        ? {
+            status: i === 3 ? 'public' : 'self-only',
+            checkedAt: new Date().toISOString(),
+            detail: '说明',
+          }
+        : undefined,
+  }));
+  const invoke = vi.fn(async (method: string) =>
+    method === 'preparation'
+      ? { purpose: '按需加载成功', advice: [] }
+      : {
+          platforms: [{ id: 'douyin', enabled: true }],
+          douyin: { verification: { paused: true } },
+          inbox: [],
+          outbox,
+          pending: 0,
+          unknown: 1,
+        },
+  );
+  try {
+    mount({
+      root,
+      signal: controller.signal,
+      invoke,
+      interval: () => ({ dispose() {} }),
+    } as unknown as WebUiPanelContext);
+    await new Promise((r) => setTimeout(r, 0));
+    expect(root.textContent).toContain('处理人工验证');
+    for (const kind of ['unknown', 'verify', 'failed', 'private', 'public']) {
+      const b = root.querySelector<HTMLButtonElement>('.sm-counters [data-kind=' + kind + ']')!;
+      expect(b.querySelector('strong')!.textContent).toBe('1');
+      b.click();
+      await new Promise((r) => setTimeout(r, 0));
+      expect(root.querySelectorAll('.sm-video')).toHaveLength(1);
+    }
+    await expandWorks(root);
+    expect(invoke.mock.calls.some((c) => c[0] === 'preparation')).toBe(false);
+    root.querySelector<HTMLDetailsElement>('.sm-receipt')!.open = true;
+    await vi.waitFor(() => expect(root.textContent).toContain('按需加载成功'));
+    const range = root.querySelector<HTMLSelectElement>('[aria-label="统计与记录时间范围"]')!;
+    range.value = '7';
+    range.dispatchEvent(new Event('change'));
+    expect(root.querySelectorAll('.sm-video')).toHaveLength(1);
+    root.querySelector<HTMLButtonElement>('.sm-routes button')!.click();
+    expect(root.querySelectorAll('.sm-video')).toHaveLength(0);
+  } finally {
+    controller.abort();
     root.remove();
   }
 });

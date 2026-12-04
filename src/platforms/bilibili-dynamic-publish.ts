@@ -151,30 +151,7 @@ export async function prepareDynamicPage(page: Page, draft: Pick<DynamicPost, 't
     if (line) await page.keyboard.insertText(line);
   }
   const expected = draft.mention ? '@' + draft.mention.name + ' ' + draft.text : draft.text;
-  const actual = (await editor.innerText())
-    .replace(/[\u200b\ufeff]/g, '')
-    .replace(/\u00a0/g, ' ')
-    .trim();
-  const joinedMention = draft.mention && '@' + draft.mention.name + draft.text;
-  if (actual !== expected && actual !== joinedMention) {
-    // Chromium innerText adds an extra newline for a blank contenteditable div.
-    const lines = await editor.evaluate(el => {
-      let result = '';
-      for (const [index, child] of Array.from(el.childNodes).entries()) {
-        if (child instanceof HTMLDivElement) {
-          if (index > 0) result += '\n';
-          if (!(child.childNodes.length === 1 && child.firstChild instanceof HTMLBRElement))
-            result += child.innerText;
-        } else if (child instanceof HTMLBRElement) result += '\n';
-        else if (child.nodeType === Node.TEXT_NODE) result += child.textContent;
-        else if (child instanceof HTMLElement) result += child.innerText;
-        else return null;
-      }
-      return result.replace(/[\u200b\ufeff]/g, '').replace(/\u00a0/g, ' ').trim();
-    });
-    if (lines === null || (lines !== expected && lines !== joinedMention))
-      throw new PlatformError('官网输入框正文或@标记发生变化，尚未提交。', 'rejected');
-  }
+  await checkEditor(editor,expected,draft.mention?.name ? '@'+draft.mention.name+draft.text : undefined,'官网输入框正文或@标记发生变化，尚未提交。');
   await page
     .locator('.bili-dyn-publishing__action.launcher:not(.disabled)')
     .waitFor({ state: 'visible', timeout: 5000 });
@@ -263,13 +240,7 @@ export async function submitDynamicPage(
     signal.throwIfAborted();
     if (!(await sessionCurrent()))
       throw new PlatformError('发布开关或登录发生变化，尚未提交。', 'rejected');
-    if (
-      (await page.locator(EDITOR).first().innerText())
-        .replace(/[\u200b\ufeff]/g, '')
-        .replace(/\u00a0/g, ' ')
-        .trim() !== expected
-    )
-      throw new PlatformError('发送前正文变化，尚未提交。', 'rejected');
+    await checkEditor(page.locator(EDITOR).first(),expected,draft.mention?.name ? '@'+draft.mention.name+draft.text : undefined,'发送前正文变化，尚未提交。');
     armed = true;
     await page
       .locator('.bili-dyn-publishing__action.launcher:not(.disabled)')
@@ -294,5 +265,40 @@ export async function submitDynamicPage(
     armed = false;
     finished = true;
     page.off('response', response);
+  }
+}
+
+async function checkEditor(
+  editor: import('playwright-core').Locator,
+  expected: string,
+  joinedMention: string | undefined,
+  message: string,
+) {
+  const actual = (await editor.innerText())
+    .replace(/[\u200b\ufeff]/g, '')
+    .replace(/\u00a0/g, ' ')
+    .trim();
+
+  if (actual !== expected && actual !== joinedMention) {
+    // Chromium innerText adds an extra newline for a blank contenteditable div.
+    const lines = await editor.evaluate((el) => {
+      let result = '';
+      for (const [index, child] of Array.from(el.childNodes).entries()) {
+        if (child instanceof HTMLDivElement) {
+          if (index > 0) result += '\n';
+          if (!(child.childNodes.length === 1 && child.firstChild instanceof HTMLBRElement))
+            result += child.innerText;
+        } else if (child instanceof HTMLBRElement) result += '\n';
+        else if (child.nodeType === Node.TEXT_NODE) result += child.textContent;
+        else if (child instanceof HTMLElement) result += child.innerText;
+        else return null;
+      }
+      return result
+        .replace(/[\u200b\ufeff]/g, '')
+        .replace(/\u00a0/g, ' ')
+        .trim();
+    });
+    if (lines === null || (lines !== expected && lines !== joinedMention))
+      throw new PlatformError(message, 'rejected');
   }
 }

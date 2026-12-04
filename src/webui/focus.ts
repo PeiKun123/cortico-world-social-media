@@ -87,7 +87,7 @@ export function focusView(
           el(
             'p',
             state.input
-              ? label.startsWith('抖音')
+              ? platform !== 'bilibili'
                 ? '请填写准确的平台账号或完整用户主页，核实后固定身份。'
                 : '昵称将按最早主动联系记录识别；也可以在配置中填写UID或主页链接立即确定。'
               : '请先在配置中填写主人账号。',

@@ -3,7 +3,7 @@ import { ROAMING_PLATFORMS, roamingConfig, type SocialMediaConfigSection } from 
 import { tiebaForumNames } from './public-post-policy.ts';
 import { isOwnerCommentRecord } from './platform.ts';
 import type { SocialStore } from './store.ts';
-export type ReadingSource = '兴趣推荐' | '主动搜索' | '相邻主题' | '指定吧首页';
+export type ReadingSource = '兴趣推荐' | '主动搜索' | '相邻主题' | '指定吧首页' | '相关推荐' | '视频合集';
 export function workFingerprint(title: string) {
   return title.normalize('NFKC').toLowerCase().replace(/#[^#\s]+/gu, '').replace(/[\p{P}\p{S}\s]/gu, '');
 }
@@ -19,7 +19,8 @@ export interface RoamSession {
   searches: number;
   exploration?: Partial<Record<'主动搜索' | '相邻主题', number>>;
   totalVideos?: number;
-  videos: Array<{ id: string; aid: string; title: string; url: string; commentsRead: number; source?: ReadingSource }>;
+  suggestions?: { fromVideo: string; related: string[]; collection: string[] };
+  videos: Array<{ id: string; aid: string; title: string; url: string; commentsRead: number; source?: ReadingSource; fromVideo?: string }>;
   summary?: string;
   completedAt?: string;
 }
@@ -235,6 +236,8 @@ export class Roaming {
         throw Error('本轮这个来源的搜索机会已用完，可选已找到的作品或结束');
       used[source] = (used[source] ?? 0) + 1;
     }
+    // A fresh search or feed request replaces the previous playback-page choices.
+    delete r.suggestions;
     r.searches++;
     this.store.saveRoam(r);
   }
@@ -244,6 +247,13 @@ export class Roaming {
       throw Error('本轮视频预算已用完，请整理心得并结束');
     this.search(id); // Bound failed/duplicate feed attempts as well as successful reads.
     return r.videos.map((v) => v.aid);
+  }
+  rememberSuggestions(id: string, fromVideo: string, list: {
+    related: { id: string }[]; collection: { id: string }[];
+  }) {
+    const round = this.session(id);
+    round.suggestions = { fromVideo, related: list.related.map(v => v.id), collection: list.collection.map(v => v.id) };
+    this.store.saveRoam(round);
   }
   duplicate(id: string, title: string) {
     const current = this.session(id);
@@ -258,6 +268,10 @@ export class Roaming {
     if (!r.videos.some((v) => v.aid === video.aid)) {
       if (this.policy(r).mode !== 'free' && r.videos.length >= this.policy(r).maxVideosPerSession)
         throw Error('本轮视频预算已用完，请整理心得并结束');
+      const list = r.suggestions;
+      const via = list?.collection.includes(video.id) ? '视频合集'
+        : list?.related.includes(video.id) ? '相关推荐' : undefined;
+      const fromSuggestion = via && source !== '兴趣推荐' && source !== '指定吧首页';
       r.totalVideos = (r.totalVideos ?? r.videos.length) + 1;
       r.videos.push({
         id: video.id,
@@ -265,7 +279,7 @@ export class Roaming {
         title: video.title.slice(0, 200),
         url: video.url,
         commentsRead: 0,
-        ...(source ? { source } : {}),
+        ...(fromSuggestion ? { source: via, fromVideo: list?.fromVideo } : source ? { source } : {}),
       });
       r.videos = r.videos.slice(-100);
       this.store.saveRoam(r);

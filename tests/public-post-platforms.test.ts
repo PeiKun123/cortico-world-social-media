@@ -550,6 +550,63 @@ describe.skipIf(!findBrowserExecutable())('public post adapter on an offline Chr
     expect(writes).toHaveLength(0);
   }, 15000);
 
+  it('captures the loaded Tieba original image and rejects a permanent placeholder', async () => {
+    const backend = new PublicPostBrowser('unused');
+    let load = true;
+    vi.spyOn(backend, 'withPublicPage').mockImplementation(async (_platform, _signal, run) => {
+      const context = await browser.newContext();
+      try {
+        await context.route('**/*', route => route.fulfill({ contentType: 'text/html', body:
+          '<div class="image-text"><div class="pb-content-wrap"><img width="180" height="80" lazy="loading" src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"></div></div>' +
+          (load ? `<script>setTimeout(()=>{const im=document.querySelector('img'); im.onload=()=>im.setAttribute('lazy','loaded');im.src='data:image/svg+xml,'+encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="180" height="80"><rect width="180" height="80" fill="blue"/></svg>');},500);</script>` : '') }));
+        const page = await context.newPage();
+        const frames = await run(page);
+        expect(await page.locator('img').getAttribute('lazy')).toBe('loaded');
+        return frames;
+      } finally { await context.close(); }
+    });
+    const adapter = new PublicPostAdapter('tieba', backend);
+    const post = { id: '111' } as Parameters<typeof adapter.gallery>[0];
+    await expect(adapter.gallery(post, [1])).resolves.toMatchObject([{ atSec: 1 }]);
+    load = false;
+    await expect(adapter.gallery(post, [1])).rejects.toThrow('未交付可核实');
+  }, 15000);
+
+  it('reopens the original Tieba detail once on HTTP 500, and stops on restrictions', async () => {
+    const backend = new PublicPostBrowser('unused');
+    const adapter = new PublicPostAdapter('tieba', backend);
+    const url = POST_ORIGINS.tieba + '/p/111';
+    const requests: string[] = [];
+    let status = 500, recover = true, body = '服务器错误';
+    vi.spyOn(backend, 'withPublicPage').mockImplementation(async (_platform, _signal, run) => {
+      const context = await browser.newContext();
+      try {
+        await context.route('**/*', route => {
+          if (route.request().resourceType() !== 'document') return route.abort();
+          requests.push(route.request().method() + ' ' + route.request().url());
+          const ok = recover && requests.length === 2;
+          return route.fulfill({ status: ok ? 200 : status, contentType: 'text/html; charset=utf-8',
+            body: ok ? '<div class="image-text"><a class="head-name" href="/home/main?id=tb.owner">楼主</a><b class="pb-title">图帖</b><div class="pb-content-wrap"><img width=20 height=20></div></div>' : body });
+        });
+        return await run(await context.newPage());
+      } finally { await context.close(); }
+    });
+    await expect(adapter.video(url, 1)).resolves.toMatchObject({ description: '', imageCount: 1 });
+    expect(requests).toEqual(['GET ' + url, 'GET ' + url]);
+    requests.length = 0;
+    recover = false;
+    await expect(adapter.video('111', 1)).rejects.toThrow('HTTP 500');
+    expect(requests).toHaveLength(2);
+    requests.length = 0;
+    body = '请完成验证';
+    await expect(adapter.video(url, 1)).rejects.toThrow('人工验证');
+    expect(requests).toHaveLength(1);
+    requests.length = 0;
+    status = 429;
+    await expect(adapter.video(url, 1)).rejects.toThrow('HTTP 429');
+    expect(requests).toHaveLength(1);
+  }, 15000);
+
   it('reads the newer Tieba original and first public comment as distinct sources', async () => {
     const backend = new PublicPostBrowser('unused');
     const thread = '<div class="image-text"><a class="head-name" href="/home/main?id=tb.owner">楼主</a>' +
@@ -605,6 +662,8 @@ describe.skipIf(!findBrowserExecutable())('public post adapter on an offline Chr
             return route.fulfill({ json: { no: 0, data: { post_id: '13' } } });
           }
           if (new URL(req.url()).origin !== POST_ORIGINS.tieba || req.resourceType() !== 'document') return route.abort();
+          if (options?.allowWrite && new URL(req.url()).searchParams.get('pid') !== '12')
+            return route.fulfill({ contentType: 'text/html', body: home });
           return route.fulfill({ contentType: 'text/html; charset=utf-8', body: thread });
         });
         return await run(await context.newPage());

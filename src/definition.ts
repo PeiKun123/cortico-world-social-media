@@ -18,7 +18,7 @@ export const SOCIALMEDIA: WorldDefinition<SocialMediaConfigSection> = {
       socialmedia_roam: '查看闲逛额度与心得，开始、结束或跳过本轮。',
       socialmedia_status: '查看连接、平台开关和待处理数量。',
       socialmedia_feed:
-        '读取抖音、贴吧或小红书的官网推荐作品候选，按本轮额度记录。',
+        '读取B站首页、抖音、贴吧或小红书的下一条官网推荐，按本轮额度记录。B站可传 fromVideo 查看相关推荐和合集。',
       socialmedia_search: '检索已启用的平台；搜索范围由平台返回。',
       socialmedia_video: '查看详情及账号可访问的字幕。',
       socialmedia_watch: '按时间抽取可访问的视频分镜，或读取抖音、贴吧、小红书图文。',

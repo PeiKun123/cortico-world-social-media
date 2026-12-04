@@ -17,6 +17,8 @@ describe.skipIf(!findBrowserExecutable())('Douyin real-browser offline boundarie
   });
   async function fixture(
     options: {
+      mixedComments?: boolean;
+      unscopedComments?: boolean;
       compatibilityWindow?: boolean;
       hideCompatibilityWindow?: boolean;
       coldFeed?: boolean;
@@ -53,6 +55,7 @@ describe.skipIf(!findBrowserExecutable())('Douyin real-browser offline boundarie
       uid?: string;
       ssr?: boolean;
       ssrSelf?: boolean;
+      slowTargetPlayer?: boolean;
       releaseAfterTask?: boolean;
       groupListening?: boolean;
     } = {},
@@ -171,11 +174,12 @@ describe.skipIf(!findBrowserExecutable())('Douyin real-browser offline boundarie
               contentType: 'application/json',
               body: JSON.stringify({
                 status_code: 0,
-                cursor: 20,
-                has_more: 0,
+                cursor: route.request().url().includes('aweme_id=123') ? 987 : 20,
+                has_more: options.mixedComments ? 1 : 0,
                 comments: [
+                  ...(options.mixedComments ? [{ cid: '66', aweme_id: '123', text: '其他作品', user: { uid:'6', nickname:'其他' } }] : []),
                   {
-                    cid: '88',
+                    cid: route.request().url().includes('aweme_id=123') ? '77' : '88',
                     text: '好可爱',
                     ...(options.commentPictures ? { image_list: [{ origin_url: { url_list: ['https://p3-sign.douyinpic.com/root.jpg'] } }] } : {}),
                     ...(options.thread
@@ -240,8 +244,14 @@ describe.skipIf(!findBrowserExecutable())('Douyin real-browser offline boundarie
                         } } })) + '</script>'
                       : '') + '<html><body><section><video id=placeholder style="width:10px;height:10px"></video><video id=real style="width:320px;height:180px;background:linear-gradient(red,blue)"></video><p>@作者 · 今天</p><div data-e2e="video-desc">游戏创作 <a href="https://www.douyin.com/search/game?aweme_id=' +
                     id +
-                    '">#游戏</a></div></section><div data-e2e="feed-comment-icon">评论</div><div id="rows"></div><section><div contenteditable="true"></div><button id="send">发送</button></section><script>' +
+                    '">#游戏</a></div></section><div data-e2e="feed-comment-icon">评论</div><div id="rows"' + (options.ssr && !options.unscopedComments ? ' data-e2e-vid="' + id + '"' : '') + '></div><section><div contenteditable="true"></div><button id="send">发送</button></section><script>' +
                     'for(const v of document.querySelectorAll("video")){let time=0;Object.defineProperties(v,{duration:{get:()=>v.id==="real"?10:2.6},readyState:{get:()=>4},seeking:{get:()=>false},currentTime:{get:()=>time,set:x=>time=x}});v.pause=()=>{};}' +
+                    (options.slowTargetPlayer ? `const real=document.getElementById('real'), region=real.closest('section');
+                      region.setAttribute('data-e2e-vid','${id}');
+                      region.style.display='none';setTimeout(()=>region.style.display='',7400);
+                      const next=document.createElement('section');next.setAttribute('data-e2e-vid','1111111111111111111');
+                      next.innerHTML='<video style="width:320px;height:180px"></video>';document.body.append(next);
+                      Object.defineProperty(next.firstChild,'duration',{get:()=>10});` : '') +
                     (options.images
                       ? 'document.querySelector("#real").remove();document.querySelector("#placeholder").remove();const image=document.createElement("img");image.style="width:320px;height:180px";Object.defineProperty(image,"naturalWidth",{get:()=>1080});document.querySelector("section").prepend(image);document.querySelector("section").append("图文");'
                       : '') +
@@ -257,6 +267,9 @@ describe.skipIf(!findBrowserExecutable())('Douyin real-browser offline boundarie
                         ';document.querySelector("#reply-root").onclick=()=>{window.replyRoot="88";window.replyParent="0";};document.querySelector("#expand").onclick=()=>{document.querySelector("#children").innerHTML=' +
                         JSON.stringify(childHTML) +
                         ';document.querySelector("#expand").remove();document.querySelector("#reply-child").onclick=()=>{window.replyRoot="88";window.replyParent="99";};};};'
+                      : '') +
+                    (options.mixedComments
+                      ? 'const show=document.querySelector("[data-e2e=feed-comment-icon]").onclick;document.querySelector("[data-e2e=feed-comment-icon]").onclick=async()=>{await show();await fetch("/aweme/v1/web/comment/list/?aweme_id=123");for(const cid of ["77","55","44"]){const row=document.querySelector("[data-e2e=comment-item]").cloneNode(true);row.querySelector("[id^=tooltip_]").id="tooltip_"+cid;if(cid==="44")row.setAttribute("data-e2e-vid","123");document.body.append(row)}};const wanted=document.querySelector("[data-e2e=feed-comment-icon]");wanted.setAttribute("data-e2e-vid","' + id + '");const other=wanted.cloneNode(true);other.setAttribute("data-e2e-vid","123");wanted.before(other);'
                       : '') +
                     (options.slowPanel
                       ? 'const openPanel=document.querySelector("[data-e2e=feed-comment-icon]").onclick;let panelTimer;document.querySelector("[data-e2e=feed-comment-icon]").onclick=()=>{if(panelTimer){clearTimeout(panelTimer);panelTimer=undefined;return;}panelTimer=setTimeout(openPanel,4200);};'
@@ -327,6 +340,27 @@ describe.skipIf(!findBrowserExecutable())('Douyin real-browser offline boundarie
       },
     };
   }
+  it('never relabels another feed panel, response or cursor as comments on the requested gallery', async () => {
+    const f = await fixture({ mixedComments: true, gallery: true });
+    try {
+      const result = await f.adapter.comments(target);
+      expect(result.items.map(row => row.id)).toEqual(['88']);
+      expect(result.nextCursor).toBe('20');
+      await expect(f.adapter.send(
+        { ...target, root: '77', parent: '77' }, '不应发出', undefined, '42',
+      )).rejects.toThrow('属于其他作品');
+      expect(f.accepted()).toBe(0);
+    } finally { await f.cleanup(); }
+  });
+  it('does not infer ownership from the modal URL when DOM-only comments lack a work marker', async () => {
+    const f = await fixture({ ssr: true, unscopedComments: true });
+    try {
+      const result = await f.adapter.comments(target);
+      expect(result.items).toEqual([]);
+      expect(result.reason).toContain('归属');
+      expect(f.accepted()).toBe(0);
+    } finally { await f.cleanup(); }
+  });
   it('keeps a useful fast network failure after releasing the browser', async () => {
     const f = await fixture({ navigationFailure: true, releaseAfterTask: true });
     try {
@@ -370,6 +404,15 @@ describe.skipIf(!findBrowserExecutable())('Douyin real-browser offline boundarie
     } finally {
       await f.cleanup();
     }
+  });
+  it('distinguishes a caller deadline from manual cancellation', async () => {
+    const f = await fixture();
+    try {
+      const signal = AbortSignal.abort(new DOMException('deadline', 'TimeoutError'));
+      await expect(f.adapter.comments(target, 1, signal)).rejects.toThrow('等待上限');
+      expect(f.adapter.status().lastFailure?.reason).not.toContain('上游取消');
+      expect(f.accepted()).toBe(0);
+    } finally { await f.cleanup(); }
   });
   it('records a caller cancellation without launching a browser or calling it a page timeout', async () => {
     const f = await fixture();
@@ -702,6 +745,17 @@ describe.skipIf(!findBrowserExecutable())('Douyin real-browser offline boundarie
       fetchImage.mockRestore();
       await f.cleanup();
     }
+  });
+  it('waits for a slow target video and ignores a visible preloaded player of equal duration', async () => {
+    const f = await fixture({ ssr: true, slowTargetPlayer: true });
+    try {
+      const video = { id, url: 'https://www.douyin.com/video/' + id, durationSec: 10 } as Parameters<DouyinPlatform['frames']>[0];
+      const frames = await f.adapter.frames(video, [2, 8]);
+      expect(frames.map(item => item.atSec)).toEqual([2, 8]);
+      expect(frames.every(item => item.bytes.length > 1000)).toBe(true);
+      await expect(f.adapter.frames({ ...video, durationSec: 30 }, [2])).rejects.toThrow('初读 30 秒，本次 10 秒');
+      expect(f.accepted()).toBe(0);
+    } finally { await f.cleanup(); }
   });
   it('reads server-rendered facts and exact comment text without a detail or comment API response', async () => {
     const f = await fixture({ ssr: true });

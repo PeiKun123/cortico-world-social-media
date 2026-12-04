@@ -1,3 +1,4 @@
+import { tiebaFloorUrl } from './public-post-policy.ts';
 import { ROAMING_PLATFORMS } from './config.ts';
 import type {
   CommentTarget,
@@ -6,7 +7,26 @@ import type {
   PublicVideo,
   PublicComment,
 } from './platform.ts';
-export type InteractionFilter = 'all' | 'pending' | 'sent' | 'roam';
+export type InteractionFilter =
+  'all' | 'pending' | 'sent' | 'roam' | 'public' | 'verify' | 'failed' | 'unknown' | 'private';
+
+export function deliveryGroup(r: SendRecord): InteractionFilter | undefined {
+  if (r.status === 'unknown') return 'unknown';
+  if (r.status === 'rejected') return 'failed';
+  if (r.status !== 'sent') return undefined;
+  return r.visibility?.status === 'public'
+    ? 'public'
+    : r.visibility?.status === 'self-only'
+      ? 'private'
+      : 'verify';
+}
+export function matchesEntry(e: InteractionEntry, filter: InteractionFilter) {
+  if (filter === 'all') return true;
+  if (filter === 'pending') return e.pending;
+  if (filter === 'roam') return Boolean(e.record?.roamId);
+  if (filter === 'sent') return e.record?.status === 'sent';
+  return !!e.record && deliveryGroup(e.record) === filter;
+}
 export interface InteractionEntry {
   id: string;
   at: number;
@@ -71,7 +91,8 @@ function dynamicPage(raw?: string) {
 export function commentLink(t: CommentTarget, receiptId?: string, resourceUrl?: string) {
   const base = videoLink(t) || ([11, 17].includes(t.type) ? dynamicPage(resourceUrl) : undefined);
   if (!base) return;
-  if ([2, 4, 5].includes(t.type)) return base; // No unverified deep-link parameters for Douyin comments.
+  if (t.type === 4) return tiebaFloorUrl(t.oid, t.root)?.href ?? base;
+  if ([2, 5].includes(t.type)) return base; // No unverified deep-link parameters for Douyin comments.
   const id = receiptId ?? t.parent;
   if (!/^\d+$/.test(id) || id === '0') return;
   const root = t.root && t.root !== '0' ? t.root : id;
@@ -89,6 +110,10 @@ export function buildInteractions(
   comments: PublicComment[] = [],
 ): InteractionGroup[] {
   const groups = new Map<string, InteractionGroup>();
+  const byVideo = new Map(videos.map((v) => [v.aid, v]));
+  const keyOf = (t: InteractionEntry['target']) => JSON.stringify([t.type, t.oid, t.parent]);
+  const byComment = new Map([...comments].reverse().map((c) => [keyOf(c.target), c]));
+  const threads = new Map<string, Map<string, InteractionGroup['threads'][number]>>();
   const supported: ReadonlySet<string> = new Set(ROAMING_PLATFORMS);
   const add = (platform: string, e: InteractionEntry, sourceUrl?: string) => {
     platform ??= 'bilibili';
@@ -96,7 +121,7 @@ export function buildInteractions(
     const key = [platform, e.target.type, e.target.oid].join(':'),
       v = [11, 17].includes(e.target.type)
         ? undefined
-        : videos.find((v) => v.aid === e.target.oid) || e.record?.preparation?.video;
+        : byVideo.get(e.target.oid) || e.record?.preparation?.video;
     let group = groups.get(key);
     if (!group) {
       group = {
@@ -126,10 +151,13 @@ export function buildInteractions(
     group.latestAt = Math.max(group.latestAt, e.at);
     const root =
       e.target.root && e.target.root !== '0' ? e.target.root : e.record?.receiptId || e.id;
-    let thread = group.threads.find((t) => t.root === root);
+    let index = threads.get(key);
+    if (!index) threads.set(key, index = new Map());
+    let thread = index.get(root);
     if (!thread) {
       thread = { key: key + ':' + root, root, entries: [] };
       group.threads.push(thread);
+      index.set(root, thread);
     }
     thread.entries.push(e);
   };
@@ -171,12 +199,7 @@ export function buildInteractions(
         : { sending: '发送中', unknown: '发送待核对', rejected: '未发出' }[r.status];
     const quote =
       r.preparation?.parent ??
-      comments.find(
-        (c) =>
-          c.target.oid === r.target.oid &&
-          c.target.type === r.target.type &&
-          c.target.parent === r.target.parent,
-      );
+      byComment.get(keyOf(r.target));
     add(r.platform, {
       id: 'out:' + r.id,
       at: Date.parse(r.createdAt) || 0,
@@ -208,15 +231,7 @@ export function filterInteractions(
     .map((g) => ({
       ...g,
       threads: g.threads.filter((t) => {
-        const match =
-          filter === 'all' ||
-          t.entries.some((e) =>
-            filter === 'pending'
-              ? e.pending
-              : filter === 'sent'
-                ? e.record?.status === 'sent'
-                : Boolean(e.record?.roamId),
-          );
+        const match = t.entries.some(e => matchesEntry(e, filter));
         return (
           match &&
           (!q ||

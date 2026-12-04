@@ -50,7 +50,7 @@ describe.skipIf(!findBrowserExecutable())('native dynamic editor in an offline b
   afterAll(async () => {
     await browser?.close();
   });
-  async function fixture(options: { twice?: boolean; wrong?: boolean; noReceipt?: boolean } = {}) {
+  async function fixture(options: { twice?: boolean; wrong?: boolean; noReceipt?: boolean; wire?: string } = {}) {
     const context = await browser.newContext();
     await context.setOffline(true);
     const page = await context.newPage();
@@ -60,7 +60,7 @@ describe.skipIf(!findBrowserExecutable())('native dynamic editor in an offline b
         body: `<div class="bili-dyn-publishing"><div contenteditable="true" style="white-space:pre-wrap;min-height:24px" class="bili-rich-textarea__inner"></div><div class="bili-dyn-publishing__action launcher disabled">发布</div></div><script>
    const editor=document.querySelector('[contenteditable]'),button=document.querySelector('.launcher');
    editor.addEventListener('input',()=>button.classList.toggle('disabled',!editor.innerText.trim()));
-   button.onclick=async()=>{const data={content:{contents:[{raw_text:${options.wrong ? "'换正文'" : 'editor.innerText.trim()'},type:1,biz_id:''}]},scene:2,attach_card:null};
+   button.onclick=async()=>{const data={content:{contents:[{raw_text:${options.wrong ? "'换正文'" : options.wire ? JSON.stringify(options.wire) : 'editor.innerText.trim()'},type:1,biz_id:''}]},scene:2,attach_card:null};
    await fetch('https://api.bilibili.com/x/dynamic/feed/create/submit_check',{method:'POST',body:JSON.stringify(data)});
    const send=()=>fetch('https://api.bilibili.com/x/dynamic/feed/create/dyn',{method:'POST',body:JSON.stringify({dyn_req:data})}).catch(()=>{});send();${options.twice ? 'send();' : ''}};
   </script>`,
@@ -98,6 +98,34 @@ describe.skipIf(!findBrowserExecutable())('native dynamic editor in an offline b
       expect(f.submitted()).toBe(1);
     } finally {
       await f.context.close();
+    }
+  });
+  it('keeps an intentional blank paragraph through the final editor check and still rejects changed text', async () => {
+    const body = '这是第一段测试文字。\n\n这里是第二段，段落之间保留空行。';
+    for (const changed of [false, true]) {
+      const f = await fixture({ wire: body });
+      try {
+        const result = submitDynamicPage(
+          f.page,
+          { text: body },
+          AbortSignal.timeout(5000),
+          async () => {
+            await f.page.locator('[contenteditable]').evaluate((e, change) => {
+              e.innerHTML =
+                '这是第一段测试文字。<div><br></div><div>这里是第二段，段落之间保留空行。</div>';
+              if (change) e.append('变化');
+            }, changed);
+            return true;
+          },
+          1000,
+          f.forward,
+        );
+        if (changed) await expect(result).rejects.toThrow(/正文变化/);
+        else expect(await result).toMatchObject({ forwarded: true });
+        expect(f.submitted()).toBe(changed ? 0 : 1);
+      } finally {
+        await f.context.close();
+      }
     }
   });
   it('does not send a changed account or changed native body', async () => {

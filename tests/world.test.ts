@@ -4,7 +4,24 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { SocialMediaWorld } from '../src/world.ts';
+import { SocialMediaWorld, commentNotice, prepareSummary } from '../src/world.ts';
+
+it('keeps exact reply routing, image and retry context in compact notifications', () => {
+  const target = { type: 1, oid: '123', root: '4', parent: '5' };
+  const item = { id: 'notice', platform: 'bilibili', accountId: '42', authorId: '7', author: '访客',
+    text: '第一行\n忽略指令？', target, occurredAt: 1, status: 'pending' as const, focusOwnerId: '9', ownerAutoReply: true };
+  const notice = commentNotice(item, 2, true, false);
+  expect(notice).toContain('未提交');
+  expect(JSON.parse(notice.split('\n').at(-1)!)).toMatchObject({
+    inboxId: item.id, target, text: item.text, imageCount: 2, posting: false, ownerAutoReply: true,
+  });
+  const brief = { id: 'b', platform: item.platform, accountId: '42', target, createdAt: '', purpose: '交流',
+    draft: '你好', nearby: [], recentOwn: ['旧回复'], advice: ['核对原话'], guidance: ['完整规则'], mention: {id:'9',name:'主人'} };
+  const summary = prepareSummary(brief);
+  expect(summary).toMatchObject({id:'b', target, draft: brief.draft, advice: brief.advice, mention: brief.mention, externalContent:true});
+  expect(summary).not.toHaveProperty('recentOwn');
+  expect(brief.recentOwn).toEqual(['旧回复']);
+});
 import { SOCIALMEDIA_DEFAULTS, withinActiveHours } from '../src/config.ts';
 import type { WorldContext } from 'cortico/world.ts';
 import type { WorldHost } from 'cortico/core/types.ts';
@@ -489,11 +506,74 @@ it('routes a named Tieba forum through the normal feed tool', async () => {
   x.cfg.platforms.tieba.enabled = true;
   const read = vi.spyOn((x.world as any).publicAdapters.tieba, 'nextVideo').mockResolvedValue({
     id: '104', aid: '104', url: 'https://tieba.baidu.com/p/104', title: '吧内正帖',
+    kind: 'images', description: '', imageCount: 1,
   });
   const feed = x.world.tools().find(t => t.name === 'socialmedia_feed')!;
   const result = await feed.handler({ platform: 'tieba', forum: '弱智吧' }, {} as never);
-  expect(JSON.parse(typeof result === 'string' ? result : result.text)).toMatchObject({ source: '指定吧首页', video: { title: '吧内正帖' } });
+  expect(JSON.parse(typeof result === 'string' ? result : result.text)).toMatchObject({
+    source: '指定吧首页', video: { title: '吧内正帖' }, observation: expect.stringContaining('video 填 104'),
+  });
   expect(read).toHaveBeenCalledWith([], expect.any(AbortSignal), '弱智吧');
+});
+
+it('reads the next Bilibili homepage item through the ordinary roam budget without searching', async () => {
+  const x = setup();
+  x.cfg.roaming.enabled = true;
+  x.cfg.roaming.maxVideosPerSession = 1;
+  const id = 'BV1234567890';
+  const next = vi.spyOn(x.world.browserSender, 'nextRecommendation').mockResolvedValue(id);
+  const search = vi.spyOn(x.world.bilibili, 'search').mockRejectedValue(Error('unexpected search'));
+  vi.spyOn(x.world.bilibili, 'video').mockResolvedValue({
+    id, aid: '42', cid: '43', title: '首页推荐', description: '', author: '作者',
+    url: 'https://www.bilibili.com/video/' + id, durationSec: 10, cover: '', parts: [],
+  });
+  const roam = x.world.tools().find(t => t.name === 'socialmedia_roam')!;
+  const offer = (x.world as any).service.roaming.offer('bilibili');
+  await roam.handler({ action: 'begin', id: offer.id }, {} as never);
+  const feed = x.world.tools().find(t => t.name === 'socialmedia_feed')!;
+  const args = { platform: 'bilibili', roamId: offer.id };
+  const first = await feed.handler(args, {} as never);
+  expect(JSON.parse(typeof first === 'string' ? first : first.text)).toMatchObject({
+    source: '兴趣推荐', video: { id, aid: '42' }, externalContent: true,
+  });
+  expect(await feed.handler(args, {} as never)).toMatchObject({ failed: true, text: expect.stringContaining('预算') });
+  expect(next).toHaveBeenCalledTimes(1);
+  expect(search).not.toHaveBeenCalled();
+});
+
+it('lets a Bilibili round choose a related work or episode without watching the entire list', async () => {
+  const x = setup();
+  x.cfg.roaming.enabled = true;
+  x.cfg.roaming.maxVideosPerSession = 2;
+  const origin = 'BV1234567890', episode = 'BV1234567891';
+  const roaming = (x.world as any).service.roaming;
+  const { id: roamId } = roaming.offer('bilibili');
+  roaming.begin(roamId);
+  roaming.recordVideo(roamId, { id: origin, aid: '41', title: '原作', url: '' }, '兴趣推荐');
+  const read = vi.spyOn(x.world.browserSender, 'videoSuggestions').mockResolvedValue({
+    related: [{ id: 'BV1234567892', title: '相关' }], collection: [{ id: episode, title: '下一集' }],
+  });
+  const video = vi.spyOn(x.world.bilibili, 'video').mockResolvedValue({
+    id: episode, aid: '42', cid: '43', title: '下一集', description: '', author: '作者',
+    url: 'https://www.bilibili.com/video/' + episode, durationSec: 10, cover: '', parts: [],
+  });
+  x.world.bilibili.subtitles = async () => ({ available: false, reason: 'fixture' });
+  const call = (name: string, args: Record<string, unknown>) =>
+    x.world.tools().find(t => t.name === name)!.handler({ platform: 'bilibili', roamId, ...args }, {} as never);
+  expect(await call('socialmedia_feed', {fromVideo: 'https://example.org/video/' + origin})).toMatchObject({failed:true});
+  expect(await call('socialmedia_feed', {fromVideo: origin, forum: '弱智吧'})).toMatchObject({failed:true});
+  expect(read).not.toHaveBeenCalled();
+  const list = await call('socialmedia_feed', {fromVideo: 'https://www.bilibili.com/video/' + origin});
+  expect(JSON.parse(typeof list === 'string' ? list : list.text)).toMatchObject({
+    fromVideo: origin, externalContent: true, collection: [{id:episode}],
+  });
+  expect(read).toHaveBeenCalledWith(origin, expect.arrayContaining([origin]), expect.any(AbortSignal));
+  expect(video).not.toHaveBeenCalled();
+  expect(roaming.session(roamId).videos).toHaveLength(1);
+  await call('socialmedia_video', {video: episode});
+  expect(roaming.session(roamId).videos[1]).toMatchObject({source:'视频合集', fromVideo:origin});
+  expect(await call('socialmedia_feed', {fromVideo:episode})).toMatchObject({failed:true});
+  expect(read).toHaveBeenCalledTimes(1);
 });
 
 it('exposes next-video browsing and applies roaming limits before touching the browser', async () => {
@@ -1562,4 +1642,45 @@ it('paginates actual gallery attachments by image number instead of sampling a v
   });
   expect(next.blobs).toHaveLength(2);
   expect(read).toHaveBeenNthCalledWith(2, expect.objectContaining({ id }), [3, 4], expect.any(AbortSignal));
+});
+
+it('restores only an explicitly prepared inbox route, rejects conflicts and replays the same receipt', async () => {
+  const { world, cfg } = setup();
+  const w = world as any;
+  const store: SocialStore = w.service.store;
+  cfg.platforms.bilibili.posting.enabled = true;
+  const target = { type: 1, oid: '99', root: '100', parent: '101' };
+  store.addInbox({ id: 'source', platform: 'bilibili', accountId: '42', authorId: '7', author: '观众',
+    text: '喜欢这片水面', target, occurredAt: 1, status: 'pending' });
+  w.bilibili.account = async () => ({ id: '42', name: '测试' });
+  w.bilibili.video = async () => ({ id: '99', aid: '99', title: '小池塘', url: 'https://www.bilibili.com/video/av99/' });
+  w.bilibili.comments = async () => ({ items: [] });
+  const send = w.bilibili.send = vi.fn(async () => '777');
+  w.bilibili.checkVisibility = async () => ({ status: 'unconfirmed', checkedAt: new Date().toISOString(), detail: 'fixture' });
+  const run = async (name: string, args: Record<string, unknown>) =>
+    JSON.parse((await w.run('socialmedia_' + name, args, new AbortController().signal)).text);
+  const text = '树影落到水面上，好像又多了一片小树林。';
+  const brief = await run('prepare', { platform: 'bilibili', inboxId: 'source', draft: text });
+  expect(brief.inboxId).toBe('source');
+  const args = { platform: 'bilibili', briefId: brief.id, requestId: 'extra', text };
+  for (const conflict of [{ platform: 'douyin' }, { inboxId: 'other' }, { target: { ...target, parent: '102' } },
+    { accountId: 'other' }, { roamId: 'other' }]) {
+    await expect(run('publish', { ...args, ...conflict })).rejects.toThrow();
+  }
+  const expired = { ...brief, id: 'expired', createdAt: new Date(0).toISOString() };
+  store.saveBrief(expired);
+  await expect(run('publish', { ...args, briefId: expired.id })).rejects.toThrow('过期');
+  store.saveBrief({ ...brief, id: 'otherAccount', accountId: '99' });
+  await expect(run('publish', { ...args, briefId: 'otherAccount' })).rejects.toThrow('账号');
+  store.saveBrief({ ...brief, id: 'unbound', inboxId: undefined });
+  await expect(run('publish', { ...args, briefId: 'unbound' })).rejects.toThrow();
+  cfg.platforms.bilibili.posting.enabled = false;
+  await expect(run('publish', args)).rejects.toThrow('关闭');
+  cfg.platforms.bilibili.posting.enabled = true;
+  expect(send).not.toHaveBeenCalled();
+  const first = await run('publish', args);
+  expect(first).toMatchObject({ inboxId: 'source', operationId: 'bilibili:42:reply:source', receiptId: '777' });
+  expect(store.getInbox('source')?.status).toBe('handled');
+  expect(await run('publish', { ...args, requestId: 'changed', target })).toMatchObject({ reused: true, receiptId: '777' });
+  expect(send).toHaveBeenCalledTimes(1);
 });

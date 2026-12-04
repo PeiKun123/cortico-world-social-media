@@ -2,6 +2,7 @@ import type { DynamicPost, DynamicPostResult } from '../dynamic-publishing.ts';
 import { submitDynamicPage, matchesPostedDynamic } from './bilibili-dynamic-publish.ts';
 import { browserCacheArgs, clearNetworkCache } from '../resources.ts';
 import { readDynamicPage, dynamicId } from './bilibili-dynamics.ts';
+import { readHomeRecommendations, readVideoSuggestions } from './bilibili-feed.ts';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import {
@@ -12,7 +13,7 @@ import {
   type Request,
   type Route,
 } from 'playwright-core';
-import { PlatformError, type CommentTarget, type SendReceipt } from '../platform.ts';
+import { PlatformError, type CommentTarget, type FocusMention, type SendReceipt } from '../platform.ts';
 import { cleanCookie, normalizeTarget, numericId, parsePlatformJson } from './bilibili.ts';
 
 const ORIGIN = 'https://www.bilibili.com';
@@ -81,6 +82,58 @@ export function commentPageUrl(input: CommentTarget, dynamicUrl?: string) {
   }
   return url.href;
 }
+// The official textarea can look identical for a real selection and typed @text.
+// Only forward the original form when its sole mapped account matches the saved brief.
+function matchesMention(form: URLSearchParams, mention: FocusMention) {
+  if (form.getAll('at_name_to_mid').length !== 1 || form.getAll('message').length !== 1) return false;
+  try {
+    const raw = form.get('at_name_to_mid')!;
+    // Reject duplicate keys too: JSON.parse alone would silently keep the last account.
+    if (!/^\s*\{\s*"(?:[^"\\]|\\.)*"\s*:\s*(?:"[0-9]+"|[0-9]+)\s*\}\s*$/.test(raw)) return false;
+    const map = parsePlatformJson(raw);
+    return Object.keys(map).length === 1 && Object.hasOwn(map, mention.name) &&
+      String(map[mention.name]) === mention.id;
+  } catch {
+    return false;
+  }
+}
+
+async function enterMention(page: Page, box: Locator, editor: Locator, mention: FocusMention, text: string) {
+  const prefix = '@' + mention.name;
+  const value = () => editor.evaluate(el =>
+    el instanceof HTMLTextAreaElement ? el.value : (el as HTMLElement).innerText);
+  if ((await value()).trim())
+    throw new PlatformError('评论框已有草稿，未覆盖或提交。', 'rejected');
+  await editor.click();
+  await editor.pressSequentially(prefix, { delay: 65 });
+  const named = box.getByText(mention.name, { exact: true })
+    .or(page.locator('[role="listbox"], bili-comment-at-panel, .bili-at-popup')
+      .getByText(mention.name, { exact: true })).filter({ visible: true });
+  await named.first().waitFor({ state: 'visible', timeout: 5000 });
+  if (await named.count() !== 1)
+    throw new PlatformError('官网@候选不唯一，未提交。', 'rejected');
+  const compatible = await named.evaluate((el, id) => {
+    for (let node: Element | null = el; node; node = node.parentElement) {
+      if (node.id === 'pub' || node.matches('[type="submit"]')) return false;
+      const uid = node.getAttribute('data-mid') ?? node.getAttribute('data-uid');
+      if (uid && uid !== id) return false;
+      if (node instanceof HTMLAnchorElement) {
+        const url = new URL(node.href);
+        if (url.hostname !== 'space.bilibili.com' || url.pathname.split('/')[1] !== id) return false;
+      }
+    }
+    return true;
+  }, mention.id);
+  if (!compatible) throw new PlatformError('官网@候选与绑定账号不符，未提交。', 'rejected');
+  await named.click({ timeout: 3000 });
+  const selected = (await value()).replace(/\u00a0/g, ' ');
+  if (selected !== prefix && selected !== prefix + ' ')
+    throw new PlatformError('官网未保留预期@名称，未提交。', 'rejected');
+  await editor.press('End');
+  await page.keyboard.insertText((selected === prefix ? ' ' : '') + text);
+  return prefix + ' ' + text;
+}
+
 export function matchesCommentRequest(form: URLSearchParams, t: CommentTarget, message: string) {
   return (
     !['is_sync', 'sync', 'sync_to_dynamic', 'sync_dynamic'].some((k) => {
@@ -161,6 +214,7 @@ export async function submitCommentPage(
   signal?: AbortSignal,
   timeout = 15000,
   sessionCurrent: () => boolean | Promise<boolean> = () => true,
+  mention?: FocusMention,
 ): Promise<SendReceipt> {
   const t = normalizeTarget(input);
   const message = text.trim();
@@ -180,7 +234,7 @@ export async function submitCommentPage(
   }
   let stage = '定位评论输入框';
   let clicked = false,
-    forwarded = false,
+    claimed = false,
     finished = false;
   let blocked: (error: PlatformError) => void = () => {};
   const blockedResult = new Promise<PlatformError>((resolve) => {
@@ -188,21 +242,27 @@ export async function submitCommentPage(
   });
   let expectedMessage = message;
   const guard = async (route: Route, request: Request) => {
-    const valid =
-      request.method() === 'POST' &&
-      matchesCommentRequest(new URLSearchParams(request.postData() || ''), t, expectedMessage);
-    if (!valid || forwarded || finished || signal?.aborted || !(await sessionCurrent())) {
-      if (!forwarded)
-        blocked(
-          new PlatformError(
-            '已拦下网页的重复请求或不匹配的正文、楼层；不会换接口重发。',
-            'rejected',
-          ),
-        );
+    // Reserve before the asynchronous account check. Two near-simultaneous requests
+    // must never both pass, even if the first one is refused or the page times out.
+    if (!clicked || claimed || finished) {
       await route.abort().catch(() => {});
       return;
     }
-    forwarded = true;
+    claimed = true;
+    const form = new URLSearchParams(request.postData() || '');
+    const verified = !mention || matchesMention(form, mention);
+    const valid = request.method() === 'POST' && verified &&
+      matchesCommentRequest(form, t, expectedMessage);
+    const permitted = valid && !signal?.aborted &&
+      await Promise.resolve().then(sessionCurrent).catch(() => false);
+    if (!permitted || finished || signal?.aborted) {
+      blocked(new PlatformError(valid
+        ? '发评前账号或权限未能核实，已停止，尚未提交。'
+        : !verified ? '官网未提供唯一且匹配的@账号编号，已拦下，未改发普通文字。'
+        : '网页请求与预期正文或楼层不符，已拦下，尚未提交。', 'rejected'));
+      await route.abort().catch(() => {});
+      return;
+    }
     await route.fallback();
   };
   await page.route(ADD + '**', guard);
@@ -223,13 +283,16 @@ export async function submitCommentPage(
     }
     const editor = box.locator('textarea, [contenteditable="true"]').first();
     stage = '填写评论输入框';
-    await editor.fill(message);
+    if (mention) {
+      stage = '选择官网@候选';
+      expectedMessage = await enterMention(page, box, editor, mention, message);
+    } else await editor.fill(message);
     // The official component prepends its visible reply placeholder for a nested reply.
     const prefix = await box.evaluate((el) => {
       const box = el as HTMLElement & { reply?: { root?: string | number }; placeholder?: string };
       return box.reply?.root && String(box.reply.root) !== '0' ? String(box.placeholder || '') : '';
     });
-    expectedMessage = prefix + message;
+    expectedMessage = prefix + expectedMessage;
     signal?.throwIfAborted();
     if (!(await sessionCurrent()))
       throw new PlatformError('发评前登录或发布开关已变化，尚未提交。', 'rejected');
@@ -574,10 +637,49 @@ export class BilibiliBrowserSender {
       this.busy = false;
     }
   }
+  private feed?: { account: string; until: number; ids: string[]; used: string[] };
+
+  async nextRecommendation(seen: string[], signal?: AbortSignal) {
+    signal?.throwIfAborted();
+    if (this.loginOpen || this.busy) throw new PlatformError('B站窗口正在使用，请稍后再看推荐。');
+    const account = /(?:^|;\s*)DedeUserID=(\d+)(?:;|$)/.exec(this.cookie())?.[1];
+    if (!account) throw new PlatformError('请先登录B站。', 'auth');
+    const recent = this.feed?.account === account ? this.feed.used : [];
+    const exclude = new Set([...seen, ...recent]);
+    let ids = this.feed?.account === account && this.feed.until > Date.now()
+      ? this.feed.ids.filter(id => !exclude.has(id)) : [];
+    if (!ids.length) {
+      ids = await this.readPage('推荐', signal, account, (page, current) =>
+        readHomeRecommendations(page, exclude, current));
+      this.feed = { account, until: Date.now() + 600000, ids, used: recent };
+    }
+    signal?.throwIfAborted();
+    const id = ids.shift()!;
+    this.feed = { account, until: this.feed!.until, ids, used: [...recent, id].slice(-80) };
+    return id;
+  }
+
+  async videoSuggestions(bvid: string, seen: string[], signal?: AbortSignal) {
+    signal?.throwIfAborted();
+    if (!/^BV[A-Za-z0-9]{10}$/.test(bvid))
+      throw new PlatformError('请提供准确的 B 站作品 BV 号。', 'rejected');
+    return this.readPage('播放页推荐', signal, undefined, (page, current) =>
+      readVideoSuggestions(page, bvid, seen, current));
+  }
+
   async readDynamics(
     options: { ownerId?: string; id?: string; limit?: number },
     signal?: AbortSignal,
     expectedAccountId?: string,
+  ) {
+    return this.readPage('动态', signal, expectedAccountId, async (page, current, accountId) => ({
+      ...(await readDynamicPage(page, options, current)), accountId,
+    }));
+  }
+
+  private async readPage<T>(
+    label: string, signal: AbortSignal | undefined, expectedAccountId: string | undefined,
+    read: (page: Page, current: AbortSignal, accountId: string) => Promise<T>,
   ) {
     if (this.loginOpen)
       throw new PlatformError('B站官网登录窗口尚待确认，请先完成或关闭登录。', 'auth');
@@ -600,14 +702,14 @@ export class BilibiliBrowserSender {
       await context.route('**/*', (r) =>
         r.request().method() === 'GET' ? r.fallback() : r.abort(),
       );
-      const result = await readDynamicPage(page, options, combined);
+      const result = await read(page, combined, account.id);
       if (this.cookie() !== session)
         throw new PlatformError('读取期间账号发生变化，本次内容未交付。', 'auth');
-      return { ...result, accountId: account.id };
+      return result;
     } catch (e) {
       if (e instanceof PlatformError) throw e;
       throw new PlatformError(
-        '官网动态读取未完成，请检查登录或验证提示；未绕过限制，也未进行发布。',
+        '官网' + label + '读取未完成，请检查登录或验证提示；未进行发布。',
         'network',
       );
     } finally {
@@ -626,8 +728,10 @@ export class BilibiliBrowserSender {
     signal?: AbortSignal,
     expectedAccountId?: string,
     dynamicUrl?: string,
+    mention?: FocusMention,
+    stillAllowed?: () => boolean,
   ): Promise<SendReceipt> {
-    return (await this.run(target, text, signal, expectedAccountId, dynamicUrl)) as SendReceipt;
+    return (await this.run(target, text, signal, expectedAccountId, dynamicUrl, mention, stillAllowed)) as SendReceipt;
   }
   private async run(
     target: CommentTarget,
@@ -635,6 +739,8 @@ export class BilibiliBrowserSender {
     signal?: AbortSignal,
     expectedAccountId?: string,
     dynamicUrl?: string,
+    mention?: FocusMention,
+    stillAllowed: () => boolean = () => true,
   ) {
     if (this.loginOpen)
       throw new PlatformError('B站官网登录窗口尚待确认，请先完成或关闭登录。', 'auth');
@@ -690,7 +796,8 @@ export class BilibiliBrowserSender {
           this.cookie() === currentSession &&
           this.canPublish() &&
           (await context.cookies(ORIGIN)).find((cookie) => cookie.name === 'DedeUserID')?.value ===
-            account.id,
+            account.id && stillAllowed(),
+        mention,
       );
       this.lastResult = {
         ready: true,
@@ -726,6 +833,7 @@ export class BilibiliBrowserSender {
     return { detail: 'B站网络缓存已清理；登录资料保留。' };
   }
   async stop() {
+    this.feed = undefined;
     this.controller.abort();
     await this.context?.close().catch(() => {});
     this.context = undefined;

@@ -1,5 +1,5 @@
 import { isPublicPostPlatform, profileId, profileUrl, PUBLIC_POST_TYPES } from './public-post-policy.ts';
-import { focusConfig } from './config.ts';
+import { douyinOperationBudgetMs, focusConfig } from './config.ts';
 import type { SocialMediaConfigSection } from './config.ts';
 import { hasIndependentOwnerComments, PlatformError, type Account, type PublicVideo, type SocialPlatform, type InboxItem } from './platform.ts';
 import type { SocialStore } from './store.ts';
@@ -229,9 +229,16 @@ export class OwnerFocus {
     if (prior && nextAt && nextAt > now && (!force || now - prior.at < 60000)) return;
     this.polling = true;
     let partialError: string | undefined;
+    const douyin = this.platform === 'douyin';
+    // The adapter bounds each visit separately. Allow the creator list and comments
+    // one shared, finite round budget, independent of the number of works/pages.
+    const roundMs = douyin ? 2 * douyinOperationBudgetMs(this.cfg.douyinBrowser?.pageWaitSeconds)
+      : this.platform === 'bilibili' ? 15000 : 40000;
+    const budget = AbortSignal.timeout(Math.ceil(roundMs));
+    let startedComments = false;
     try {
-      const budget = AbortSignal.timeout(this.platform !== 'bilibili' ? 40000 : 15000),
-        combined = signal ? AbortSignal.any([signal, budget]) : budget;
+      const combined = signal ? AbortSignal.any([signal, budget]) : budget;
+      combined.throwIfAborted();
       if (!binding && adapter.resolveCreator) {
         const accountOwner = await adapter.resolveCreator(input, combined);
         if (
@@ -323,10 +330,12 @@ export class OwnerFocus {
       const recent = works.slice(0, auto ? this.settings.maxVideos : 3),
         selected = (this.platform === 'xiaohongshu' ? fresh : undefined) ??
           (recent.length ? recent[(prior?.cursor ?? 0) % recent.length] : undefined);
+      // Rotate the first slot too, so one slow newest work cannot starve all older works.
+      const firstTwo = douyin ? [selected, recent[0]] : [recent[0], selected];
       const scan = auto
         ? [
             ...new Map(
-              [recent[0], selected, recent[((prior?.cursor ?? 0) + 1) % Math.max(1, recent.length)]]
+              [...firstTwo, recent[((prior?.cursor ?? 0) + 1) % Math.max(1, recent.length)]]
                 .filter(Boolean)
                 .map((w) => [w!.video.aid, w!]),
             ).values(),
@@ -342,17 +351,25 @@ export class OwnerFocus {
         type CommentPage = { items?: Array<
           import('./platform.ts').PublicComment & { replies?: import('./platform.ts').PublicComment[] }
         >; nextCursor?: string };
+        combined.throwIfAborted();
+        startedComments = true;
         const head = await adapter.comments(target(workId), 1, combined) as CommentPage;
         const pages = [{ data: head, baseline: firstAutoScan }];
         // Check the head on every round, then use the remaining slots to continue the previous sweep.
         let cursor = previousScan?.cursor ?? head.nextCursor;
         const baseline = previousScan?.cursor ? Boolean(previousScan.baseline) : firstAutoScan;
+        let stopAfterSaving: { error: unknown } | undefined;
         if (auto) for (let page = 2; page <= 3 && cursor; page++) {
           try {
             const data = await adapter.comments(target(workId), page, combined, cursor) as CommentPage;
             pages.push({ data, baseline });
             cursor = data.nextCursor === cursor ? undefined : data.nextCursor;
           } catch (error) {
+            if (douyin) {
+              // Commit the pages already read before reporting a timeout, cancellation or verification.
+              stopAfterSaving = { error };
+              break;
+            }
             if (combined.aborted && !scanAllComments) throw error;
             partialError = '后续评论页未读全，保留本次已读评论，下次继续检查。';
             break;
@@ -427,27 +444,36 @@ export class OwnerFocus {
             ...(scanAllComments ? { commentScans } : {}) };
           this.store.saveFocusCheck(key, prior);
         }
+        if (stopAfterSaving) throw stopAfterSaving.error;
         if (scanAllComments && combined.aborted) break;
       }
+      const completed = douyin ? Date.now() : now;
       this.store.saveFocusCheck(key, {
         ...prior,
-        at: now,
-        nextAt: now + interval * 60000,
+        at: completed,
+        nextAt: completed + interval * 60000,
         cursor: (prior?.cursor ?? 0) + 1,
         error: partialError,
       });
     } catch (e) {
-      if (signal?.aborted) return;
+      const callerTimeout = signal?.aborted && signal.reason?.name === 'TimeoutError';
+      if (signal?.aborted && !callerTimeout) return;
       const protectedFailure = e instanceof PlatformError && ['auth', 'rate'].includes(e.kind);
       const retryMinutes = autoConfigured && hasIndependentOwnerComments(this.platform) && !protectedFailure
         ? Math.min(interval, 5)
         : Math.max(10, this.settings.intervalMinutes);
+      const rotate = douyin && startedComments && !protectedFailure;
+      const message = e instanceof Error ? e.message.slice(0, 200) : '关注读取暂不可用';
+      const reason = douyin && budget.aborted && !callerTimeout && !protectedFailure
+        ? '抖音特别关注达到本轮等待上限（' + roundMs / 1000 + ' 秒）。'
+        : callerTimeout ? '外层检查达到等待上限。' : message;
       this.store.saveFocusCheck(key, {
         ...prior,
-        at: now,
+        ...(douyin && autoConfigured && startedComments ? { autoReplySince: prior?.autoReplySince ?? now / 1000 } : {}),
+        at: douyin ? Date.now() : now,
         nextAt: Date.now() + retryMinutes * 60000,
-        cursor: prior?.cursor ?? 0,
-        error: e instanceof Error ? e.message.slice(0, 200) : '关注读取暂不可用',
+        cursor: (prior?.cursor ?? 0) + Number(rotate),
+        error: rotate ? reason + ' 已保留已读评论和待办，下轮轮换作品检查。' : reason,
       });
     } finally {
       this.polling = false;
