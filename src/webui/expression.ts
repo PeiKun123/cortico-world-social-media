@@ -1,4 +1,4 @@
-import { CHAT_SCENES } from '../expression-scenes.ts';
+import { voiceSettings } from './voice.ts';
 import type { WebUiPanelContext } from 'cortico/web/shared/client-panel.ts';
 import type { ExpressionPractice, ExpressionSample } from '../expression.ts';
 import type { SocialPlatformConfig } from '../config.ts';
@@ -7,11 +7,6 @@ import { PUBLIC_POST_NAMES, tiebaForumNames, type PublicPostPlatform } from '../
 export type PublicPlatformSettings = Partial<Record<PublicPostPlatform, SocialPlatformConfig & { bound: boolean; loginOpen?: boolean; paused?: string; account?: { name: string }; focusStatus?: { binding?: { name: string }; check?: { error?: string }; reading?: { cachedWorks: number } } }>>;
 
 type Snapshot = {
-  settings: { corpus?: boolean; practice?: boolean; training?: boolean; tieba?: boolean; xiaohongshu?: boolean };
-  bound?: boolean;
-  trainingBlocked?: string;
-  running?: boolean;
-  invited?: boolean;
   samples: ExpressionSample[];
   practices: ExpressionPractice[];
   practicePage: number;
@@ -72,37 +67,11 @@ export function expressionSettings(ctx: WebUiPanelContext, refreshPublic: () => 
     }, { signal: ctx.signal });
     return { row, input };
   }
-  function chatUsage(row: Pick<ExpressionPractice, 'id'|'chatUse'>, lesson: string, query: string) {
-    const use = el('details');
-    use.append(el('summary', row.chatUse ? '日常聊天 · 已采用' : '用于日常聊天'),
-      el('p', '选择场景，留一句愿意让小K采用的表达建议。同一场景采用一条建议，新的选择会替换旧建议。停用后保留原练习。'));
-    const scene = el('select'); scene.setAttribute('aria-label', '适用场景');
-    for (const [key, label] of Object.entries(CHAT_SCENES)) { const opt = el('option', label); opt.value = key; scene.append(opt); }
-    const advice = el('textarea'); advice.maxLength = 120; advice.setAttribute('aria-label','日常表达提示');
-    advice.value = row.chatUse?.advice ?? (lesson.length <= 120 ? lesson : '');
-    advice.placeholder = '用自己的话写一句可迁移的技巧，最多120字。';
-    if (row.chatUse) scene.value = row.chatUse.scene;
-    use.append(scene, advice, action('采用到日常聊天', async () => {
-      await ctx.invoke('expressionChatUse', [row.id, scene.value, advice.value]); await refresh(query);
-    }));
-    if (row.chatUse) use.append(action('停用日常提示', async () => {
-      await ctx.invoke('expressionChatUse', [row.id, null]); await refresh(query);
-    }));
-    return use;
-  }
   async function refresh(query = queryValue, requestedPage = practicePage) {
     queryValue = query;
     const ticket = ++revision;
     const next = await ctx.invoke<Snapshot>('expressionList', [query, requestedPage, archived]);
     if (ctx.signal.aborted || ticket !== revision) return;
-    practice.input.checked = next.settings.practice === true;
-    controls.hidden = !practice.input.checked;
-    training.input.checked = next.settings.training === true;
-    openBound.hidden = !next.bound;
-    resume.hidden = !next.bound || !next.trainingBlocked;
-    connection.textContent = next.trainingBlocked ? '训练已暂停 · ' + next.trainingBlocked :
-      next.running ? '正在和 Gemini 聊天' : next.invited ? '等小K选话题' :
-      next.bound ? training.input.checked ? '训练已开启，空闲后继续' : '已绑定教学会话' : '尚未绑定教学会话';
     const previousPage = practicePage;
     practicePage = next.practicePage;
     const rendered = JSON.stringify([query, archived, next.archivedTotal, next.archivable, next.handbookTotal, next.samples, next.practicePage, next.practiceTotal, next.practices, next.handbook]);
@@ -133,12 +102,7 @@ export function expressionSettings(ctx: WebUiPanelContext, refreshPublic: () => 
     records.append(el('summary', (archived ? '已归档练习 · ' : '最近练习 · ') + next.practiceTotal));
     const guide = el('p', '每页最多 3 条。点开一条，即可查看对话和复盘。');
     guide.className = 'sm-practice-guide';
-    records.append(guide, el('p', '当前练习 ' + (next.activeTotal ?? next.practiceTotal) + '/300 · 已归档 ' + (next.archivedTotal ?? 0) + '。满额后新练习自动归档最早一条已评估记录，保留原文及采纳状态。'));
-    if (next.archivable) records.append(action('归档已评估练习（' + next.archivable + '）', async () => {
-      const count = await ctx.invoke<number>('expressionArchiveReviewed', []);
-      status.textContent = '已归档 ' + count + ' 条，可在归档中查看。';
-      await refresh(query, 1);
-    }));
+    records.append(guide);
     if (next.archivedTotal || archived) records.append(action(archived ? '返回当前练习' : '查看已归档练习', async () => {
       archived = !archived;
       await refresh(query, 1);
@@ -187,7 +151,6 @@ export function expressionSettings(ctx: WebUiPanelContext, refreshPublic: () => 
       if ((row.followups?.length ?? 0) >= row.feedback.length && row.followups?.length)
         message('小K · 追问（未保存回复）', row.followups.at(-1)!.message, 'student');
       if (row.reason) card.append(el('p', row.reason));
-      const inHandbook = row.adopted ?? row.assessment?.verdict === 'keep';
       if (row.reflection) {
         const r = row.reflection;
         const review = el('div');
@@ -196,24 +159,15 @@ export function expressionSettings(ctx: WebUiPanelContext, refreshPublic: () => 
           el('p', '新题：' + r.newQuestion), el('p', '小K的回答：' + r.newAnswer),
           el('p', row.adopted === false ? '已手动撤回' : row.assessment ? '小K评估：' +
             (row.assessment.verdict === 'keep' ? '已收录 · ' : '已跳过 · ') + row.assessment.reason :
-            row.adopted ? '已手动收录' : '等待交接时由小K评估，训练可继续。'),
-          action(inHandbook ? '撤回手册条目' : '手动收录', async () => {
-            await ctx.invoke('expressionAdopt', [row.id, !inHandbook]);
-            await refresh(query);
-          }));
-        review.append(chatUsage(row, r.lesson, query));
+            row.adopted ? '已手动收录' : '当时尚未评估。'));
         card.append(review);
-      } else if (row.status === 'review') card.append(el('p', '点评已收到，等小K记录取舍与新题。'));
-      if (row.status !== 'running' && !inHandbook) card.append(action('移除练习记录', async () => {
-        await ctx.invoke('expressionRemovePractice', [row.id]);
-        await refresh(query);
-      }));
+      }
       item.append(summary, card);
       records.append(item);
     }
     list.append(records);
     const handbook = el('details');
-    handbook.append(el('summary', '说话手册 · ' + (next.handbookTotal ?? next.handbook.length)), el('p', '按话题找练习，展开「用于日常聊天」采纳或停用一条建议。启用人格化练习后，配套 QQ 与陪伴会按当前场景取用，无需启动 Gemini 训练。'));
+    handbook.append(el('summary', '说话手册 · ' + (next.handbookTotal ?? next.handbook.length)), el('p', '过去收录的表达经验，只供查阅。'));
     const search = el('input');
     search.type = 'search';
     search.value = query;
@@ -223,17 +177,11 @@ export function expressionSettings(ctx: WebUiPanelContext, refreshPublic: () => 
       const rendered = list.lastElementChild as HTMLDetailsElement | null;
       if (rendered) rendered.open = true;
     }));
-    for (const row of next.handbook) handbook.append(el('p', row.lesson + (row.source ? ' · ' + row.source : '')), chatUsage(row, row.lesson, query));
+    for (const row of next.handbook) handbook.append(el('p', row.lesson + (row.source ? ' · ' + row.source : '')));
     if (!next.handbook.length) handbook.append(el('p', '没有匹配的已收录经验。'));
     list.append(handbook);
     [materials, records, handbook].forEach((details, i) => { details.open = opened[i] ?? false; });
   }
-  const save = (key: keyof Snapshot['settings']) => async (value: boolean) => {
-    await ctx.invoke('settings', [{ ['worlds.socialmedia.experiments.' + key]: value }]);
-    await refresh();
-  };
-  const practice = toggle('人格化练习', false, save('practice'));
-  const training = toggle('开始训练', false, save('training'));
   const publicFields = (['xiaohongshu', 'tieba'] as const).map(key => {
     const label = PUBLIC_POST_NAMES[key];
     const result = el('pre');
@@ -530,78 +478,19 @@ export function expressionSettings(ctx: WebUiPanelContext, refreshPublic: () => 
     for (const [key, platform] of publicFields)
       platform.render(states?.[key], key === 'xiaohongshu' ? xiaohongshuOwnerCount : undefined);
   }
-  const controls = el('div');
-  controls.className = 'sm-experiment-controls';
-  controls.hidden = true;
-  const connection = el('p', '正在检查教学会话…');
-  const openBound = action('在专用 Edge 查看已绑定会话', async () => {
-    const result = await ctx.invoke<{ message: string }>('expressionOpenBound', []);
-    status.textContent = result.message;
-  });
-  openBound.hidden = true;
-  const resume = action('检查并恢复训练', async () => {
-    status.textContent = '正在检查已绑定会话…';
-    const result = await ctx.invoke<{ message: string }>('expressionResume', []);
-    status.textContent = result.message;
-    await refresh();
-  });
-  resume.hidden = true;
-  const teachingUrl = el('input');
-  teachingUrl.type = 'url';
-  teachingUrl.placeholder = '粘贴 Gemini 教学会话网址';
-  teachingUrl.setAttribute('aria-label', teachingUrl.placeholder);
-  teachingUrl.maxLength = 1500;
-  const buttons = el('div');
-  buttons.className = 'sm-experiment-buttons';
-  buttons.append(action('用 Edge 打开 Gemini', async () => {
-    const result = await ctx.invoke<{ message: string }>('expressionLogin', []);
-    status.textContent = result.message;
-  }), teachingUrl, action('验证并绑定会话', async () => {
-    const url = teachingUrl.value.trim();
-    if (!url) throw Error('请先粘贴地址栏里的教学会话网址。');
-    status.textContent = '正在检查登录和教学会话…';
-    const result = await ctx.invoke<{ message: string }>('expressionBind', [url]);
-    teachingUrl.value = '';
-    status.textContent = result.message;
-    await refresh();
-  }));
-  const trainingCost = el('p', '持续训练 · 高消耗。发问、追问和复盘会多次调用小K的模型，Gemini 的回复另占网页额度。空闲时会接着练，目前没有每日练习轮数设置。建议先短时试用，练完关闭「开始训练」。');
-  trainingCost.className = 'sm-platform-boundary';
-  controls.append(
-    training.row, trainingCost,
-    el('p', '开启后，小K空闲时会优先和 Gemini 练口语，自动发问和追问。私聊、控制台消息、主人作品下待回复的评论和到期计划优先，忙完会继续。每轮最多收四条回复，轮与轮之间约等半分钟。'),
-    el('p', '发问、追问和复盘会自动继续。上下文交接后由小K评估经验，值得复用的会收进说话手册。暂停后先点「在专用 Edge 查看已绑定会话」，检查是否需要登录或验证，也可核对上条消息是否发出。关掉专用窗口，再点「检查并恢复训练」，原地址无需重贴。网页明确提示会话太长时，再换一条教学会话；普通超时先核对发问是否已送达。'),
-    el('p', '首次用专用 Edge 登录 Gemini 后，打开已经聊过至少一轮的教学会话，复制地址栏网址。关闭专用窗口后粘贴并绑定。地址会保存，只有换教学会话时才需要重新粘贴。平时验证和训练都在后台。连续训练复用同一条会话，页面跳到别处会暂停。每次发问自带小K的 AI 学员身份和点评要求。'),
-    buttons, connection, openBound, resume,
-  );
-  const cards = el('div');
-  cards.className = 'sm-experiment-cards';
-  const practiceCard = el('article');
-  const practiceRisk = el('span', '易风控');
-  practiceRisk.className = 'sm-risk-badge';
-  practiceRisk.setAttribute('aria-hidden', 'true');
-  practice.row.append(practiceRisk);
-  practiceCard.append(practice.row,
-    el('p', '实验性网页陪练。小K自己选话题和 Gemini 聊，再试试学到的表达。网页版限额、登录失效或页面变动都可能暂停练习。'),
-    el('p', '开启「开始训练」后消耗较高，建议按需开启。'),
-    el('p', '账号风险提示：自动连续访问 Gemini 网页可能触发 Google 人工验证、限流或账号使用限制。遇到提示请关闭训练，在专用窗口查看账号状态。'), controls);
-  const ownerPractice = el('article');
-  ownerPractice.append(el('h4', '和主人练一句'), el('p',
-    '在私聊或本地控制台里直接说「陪我练一句」。小K先找出一句明显像套话的表达，再只问一句「这句听着奇怪吗？」也可以告诉它你会怎么说。需要时才练，沿用当前聊天的模型，不另外打开 Gemini。'));
-  cards.append(practiceCard, ownerPractice);
+  const voice = voiceSettings(ctx);
+  const archive = el('details');
+  archive.append(el('summary', '表达素材与历史练习'), el('p', '仍可管理各平台收藏的公开素材。旧陪练和说话手册仅供查阅。'),
+    action('刷新记录', () => refresh()), status, list);
   body.className = 'sm-experiment-body';
-  body.append(el('p', '实验平台和练习每次启动 World 时关闭。手动开启后仅本次运行有效。'), cards, action('刷新练习与素材', () => refresh()), status, list);
+  body.append(voice.box, archive);
   section.append(el('summary', '实验功能'), body);
-  section.addEventListener('toggle', () => {
-    if (section.open) void refresh().catch(error => { status.textContent = error.message; });
+  archive.addEventListener('toggle', () => {
+    if (archive.open) void refresh().catch(error => { status.textContent = error.message; });
   }, { signal: ctx.signal });
-  ctx.interval(() => {
-    if (section.open && !list.contains(document.activeElement))
-      void refresh().catch(error => { status.textContent = error.message; });
-  }, 12000);
   return {
     element: section,
     publicPanels: publicFields.map(([key, platform]) => [key, PUBLIC_POST_NAMES[key], platform.card] as const),
-    renderPublic,
+    renderPublic, renderVoice: voice.render,
   };
 }

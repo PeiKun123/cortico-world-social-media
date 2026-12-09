@@ -72,7 +72,7 @@ it.skipIf(!executablePath)('waits for a complete Gemini response before asking t
     await context.route('**/*', handle);
     return context;
   });
-  const teacher = new GeminiPractice('unused-profile');
+  const teacher = new GeminiPractice('unused-profile', () => 64);
   try {
     const feedback: string[] = [];
     await expect(teacher.verifyConversation('https://gemini.google.com/app')).rejects.toThrow('教学会话网址');
@@ -87,7 +87,10 @@ it.skipIf(!executablePath)('waits for a complete Gemini response before asking t
     await teacher.practice('https://gemini.google.com/app/practice-test', '第一题', '再出一道新题', AbortSignal.timeout(9000), text => feedback.push(text));
     expect(feedback).toEqual(['完整回复 1', '完整回复 2']);
     expect(submitted).toEqual(['第一题', '再出一道新题']);
-    expect(launch).toHaveBeenCalledWith('unused-profile', expect.objectContaining({ channel: 'msedge', headless: true }));
+    expect(launch).toHaveBeenCalledWith('unused-profile', expect.objectContaining({
+      channel: 'msedge', headless: true,
+      args: expect.arrayContaining(['--disk-cache-size=67108864', '--media-cache-size=67108864']),
+    }));
     launch.mockClear();
     await teacher.practice('https://gemini.google.com/app/practice-test', '新话题', undefined, AbortSignal.timeout(7000), text => feedback.push(text), true);
     await teacher.practice('https://gemini.google.com/app/practice-test', '接着问', undefined, AbortSignal.timeout(7000), text => feedback.push(text), true);

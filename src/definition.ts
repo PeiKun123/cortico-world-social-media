@@ -11,9 +11,10 @@ export const SOCIALMEDIA: WorldDefinition<SocialMediaConfigSection> = {
     tools: describeTools(SOCIALMEDIA_TOOL_DECLS, {
       socialmedia_dynamic:
         '读取B站动态，或准备并发布纯文字动态；支持原生@特别关注，结果不明不补发。不支持私信。',
+      socialmedia_douyin_owner_reply: '仅对本地绑定的主人在抖音原私信会话回复纯文字。',
       socialmedia_groupchat: '读取本地指定抖音群并在该群接话，与QQ、Dungeon、评论区独立。',
       socialmedia_focus: '查看本地特别关注绑定、近期作品及参与记录，不能修改主人账号。',
-      socialmedia_expression: '保存公开引文，有邀请时在绑定的 Gemini 教学会话里练习，复盘、交接时评估训练经验，或检索说话手册。',
+      socialmedia_expression: '按平台保存或查看公开表达素材。公开评论可在配置中启用本地去腥处理。',
       socialmedia_prepare: '发言前整理原话、依据与友善表达建议，不发送内容。',
       socialmedia_roam: '查看闲逛额度与心得，开始、结束或跳过本轮。',
       socialmedia_status: '查看连接、平台开关和待处理数量。',
@@ -27,10 +28,8 @@ export const SOCIALMEDIA: WorldDefinition<SocialMediaConfigSection> = {
       socialmedia_publish: '发布公开评论并保存实际结果。',
     }),
     events: [
-      { type: 'socialmedia.expression.handoff-needed', description: 'Gemini 明确提示教学会话达到长度限制，请告知主人切换绑定。' },
-      { type: 'socialmedia.expression.invite', description: '可选表达练习机会。小K自选公开话题，或跳过。' },
-      { type: 'socialmedia.expression.review', description: 'Gemini 有回复，可在连续训练中接着追问，或试一道新题并保存复盘。' },
-      { type: 'socialmedia.expression.assess', description: '上下文交接后，小K可评估近期训练经验的实用性并决定是否收进说话手册。' },
+      { type: 'socialmedia.douyin.share', description: '主人私信分享的作品，只读。' },
+      { type: 'socialmedia.douyin.owner', description: '本地已绑定主人抖音一对一会话的新文字或视频卡，只在原会话接话。' },
       {
         type: 'socialmedia.group.invite',
         description: '本地开启后，安静空闲时可在指定抖音群发起新话题；有限频率且可放弃。',

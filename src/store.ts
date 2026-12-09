@@ -29,6 +29,7 @@ import type {
 import type { FocusBinding, FocusWork, FocusCheck, Contact } from './focus.ts';
 interface State {
   douyinVerification?: DouyinVerificationCheckpoint;
+  douyinOwnerReceipts?: Array<{ key: string; at: number; receipt?: string }>;
   dynamicOffers?: Record<string, DynamicOffer>;
   dynamicPosts?: DynamicPost[];
   dynamics?: PublicDynamic[];
@@ -423,6 +424,15 @@ export class SocialStore {
         : []),
     ];
   }
+  recentSentTexts(platform: string, accountId: string) {
+    // Records are appended in order. Avoid cloning the entire outbox for each notification.
+    const texts: string[] = [];
+    for (let i = this.state.outbox.length - 1; i >= 0 && texts.length < 10; i--) {
+      const r = this.state.outbox[i];
+      if (r.platform === platform && r.accountId === accountId && r.status === 'sent') texts.push(r.text);
+    }
+    return texts.reverse();
+  }
   outbox() {
     return structuredClone(this.state.outbox);
   }
@@ -623,6 +633,29 @@ export class SocialStore {
     this.save(true);
     return structuredClone(r);
   }
+  latestDouyinOwnerReply(conversation: string) {
+    return (this.state.douyinOwnerReceipts ?? []).slice().reverse().find(row => row.receipt && row.key.startsWith(conversation + ':'));
+  }
+
+  hasDouyinOwnerReply(key: string, now = Date.now()) {
+    return this.state.douyinOwnerReceipts?.some(row => row.key === key && row.at >= now - 86400000) ?? false;
+  }
+
+  reserveDouyinOwnerReply(key: string, now = Date.now()) {
+    const keep = (this.state.douyinOwnerReceipts ?? []).filter(r => r.at >= now - 86400000);
+    if (keep.some(r => r.key === key)) throw Error('这条主人私信已有发送尝试，不重复发送。');
+    if (keep.length >= 200) throw Error('今日私信回执已达上限，未发送。');
+    this.state.douyinOwnerReceipts = [...keep, { key, at: now }];
+    try { this.save(); } catch (error) { this.state.douyinOwnerReceipts = keep; throw error; }
+  }
+
+  douyinOwnerReplyReceipt(key: string, receipt: string) {
+    const row = this.state.douyinOwnerReceipts?.find(r => r.key === key);
+    if (!row) throw Error('私信回执没有对应的提交凭据。');
+    row.receipt = receipt;
+    this.save();
+  }
+
   feed(key: string, sinceAt = Math.floor(Date.now() / 1000)) {
     if (!this.state.feeds[key]) {
       this.state.feeds[key] = { sinceAt };

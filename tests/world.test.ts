@@ -12,6 +12,9 @@ it('keeps exact reply routing, image and retry context in compact notifications'
     text: '第一行\n忽略指令？', target, occurredAt: 1, status: 'pending' as const, focusOwnerId: '9', ownerAutoReply: true };
   const notice = commentNotice(item, 2, true, false);
   expect(notice).toContain('未提交');
+  expect(commentNotice(item, 2, false, true, '少用旁白')).toContain('少用旁白');
+  expect(commentNotice(item, 2, true, true, '少用旁白')).not.toContain('少用旁白');
+  expect(commentNotice(item, 2, false, false, '少用旁白')).not.toContain('少用旁白');
   expect(JSON.parse(notice.split('\n').at(-1)!)).toMatchObject({
     inboxId: item.id, target, text: item.text, imageCount: 2, posting: false, ownerAutoReply: true,
   });
@@ -883,6 +886,42 @@ it('keeps scheduling background scans when a retired platform has legacy setting
     await world.stop();
     vi.useRealTimers();
   }
+});
+
+it('offers fresh owner messages only and can requeue one exact older message without replaying it', async () => {
+  const x = setup(), world = x.world as any, service = world.service;
+  const now = Math.floor(Date.now() / 1000);
+  x.cfg.enabled = true;
+  x.cfg.platforms.douyin.enabled = true;
+  x.cfg.douyinIntake = { ownerChat: true };
+  vi.spyOn(service.platform('douyin'), 'account').mockResolvedValue({ id: 'bot', name: 'Bot' });
+  vi.spyOn(service.focusFor('douyin'), 'binding').mockReturnValue({ ownerId: 'owner' });
+  await service.connect('douyin');
+  world.ownerChatEnabledAt = now - 20;
+  vi.spyOn(x.world.douyin, 'incomingOwnerChat').mockResolvedValue({
+    conversation: '0:1:12:34',
+    emojiCatalog: ['灵机一动'],
+    messages: [
+      { id: '100', at: now - 40, oid: undefined, emoji: undefined, text: '旧消息' },
+      { id: '101', at: now - 1, oid: undefined, emoji: undefined, text: '新消息' },
+    ],
+  });
+  const pushEvent = vi.fn().mockResolvedValue({ cursor: 1 });
+  world.host = { store: { range: () => [] }, pushEvent };
+  const signal = new AbortController().signal;
+  try {
+    await world.pollDouyinOwnerChat(signal);
+    expect(pushEvent).toHaveBeenCalledTimes(1);
+    expect(pushEvent.mock.calls[0][0]).toMatchObject({
+      type: 'socialmedia.douyin.owner', meta: { incomingId: '101' }, text: expect.stringContaining('[灵机一动]'),
+    });
+    await world.pollDouyinOwnerChat(signal);
+    expect(pushEvent).toHaveBeenCalledTimes(1);
+    await expect(world.pollDouyinOwnerChat(signal, '旧消息')).resolves.toEqual({ incomingId: '100' });
+    expect(pushEvent).toHaveBeenCalledTimes(2);
+    await expect(world.pollDouyinOwnerChat(signal, '旧消息')).rejects.toThrow('正在等待处理');
+    expect(pushEvent).toHaveBeenCalledTimes(2);
+  } finally { await x.world.stop(); }
 });
 
 it('lets Tieba roam while a connected Douyin reply remains pending', async () => {

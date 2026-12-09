@@ -1,3 +1,4 @@
+import { browserCacheArgs, RESOURCE_DEFAULTS } from '../resources.ts';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { chromium, type BrowserContext, type Page, type Request, type Response } from 'playwright-core';
@@ -49,7 +50,7 @@ export class PublicPostBrowser {
   private restrictedNote?: { id: string; ownerId: string };
   recoveryNote(platform: PublicPostPlatform) { return platform === 'xiaohongshu' && this.restrictedNote ? { ...this.restrictedNote } : undefined; }
   private readonly loginWindows = new Map<PublicPostPlatform, BrowserContext>();
-  constructor(private readonly profileRoot: string) {}
+  constructor(private readonly profileRoot: string, private readonly cacheMB: () => number = () => RESOURCE_DEFAULTS.browserCacheMB) {}
 
   loginOpen(platform: PublicPostPlatform) { return this.loginWindows.has(platform); }
   paused(platform: PublicPostPlatform) { return this.blocked.get(platform)?.message; }
@@ -60,7 +61,7 @@ export class PublicPostBrowser {
     return chromium.launchPersistentContext(join(this.profileRoot, platform), {
       executablePath, headless, chromiumSandbox: true, timeout: 15000,
       ...(!manualLogin ? { serviceWorkers: 'block' as const } : {}),
-      locale: 'zh-CN', args: ['--disable-notifications', '--disable-background-mode'],
+      locale: 'zh-CN', args: ['--disable-notifications', '--disable-background-mode', ...browserCacheArgs(this.cacheMB())],
     }).catch(() => {
       throw Error(PUBLIC_POST_NAMES[platform] + '专用 Edge 启动失败，请检查是否还有旧版的专用窗口打开。');
     });

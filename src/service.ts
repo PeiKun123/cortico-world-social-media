@@ -319,8 +319,9 @@ export class SocialService {
       this.adapters.has(i.platform) &&
       this.cfg.platforms[i.platform]?.enabled &&
       !this.adapters.get(i.platform)?.paused &&
-      (i.focusOwnerId
-        ? this.focusFor(i.platform).settings.enabled &&
+      (i.platform === 'douyin' && i.douyinIntake
+        ? this.cfg.douyinIntake?.mentions === true
+        : i.focusOwnerId ? this.focusFor(i.platform).settings.enabled &&
           (!i.ownerAutoReply || this.focusFor(i.platform).settings.autoReplyNewComments)
         : this.cfg.platforms[i.platform]?.monitor.enabled) &&
       this.notificationAccountMatches(i, allowRecovery) &&

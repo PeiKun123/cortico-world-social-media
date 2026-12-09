@@ -2,6 +2,8 @@ import { focusStatus, focusView, type FocusSnapshot } from '../src/webui/focus.t
 import { SOCIALMEDIA_DEFAULTS } from '../src/config.ts';
 // @vitest-environment jsdom
 import { describe, expect, it, vi } from 'vitest';
+import { voiceSettings } from '../src/webui/voice.ts';
+import { VOICE_RULES } from '../src/voice-rules.ts';
 import { connectionEvidence, mount, mountSettings } from '../src/webui/client.ts';
 import type { WebUiPanelContext } from 'cortico/web/shared/client-panel.ts';
 async function expandWorks(root: HTMLElement) {
@@ -1669,4 +1671,79 @@ it('separates uncertain delivery from uncertain visibility, filters platforms an
     controller.abort();
     root.remove();
   }
+});
+
+it('saves public voice preferences independently and keeps edits across status refreshes', async () => {
+  const controller = new AbortController();
+  const changes: Record<string, unknown>[] = [];
+  let fail = false;
+  const editor = voiceSettings({
+    signal: controller.signal,
+    invoke: async (method: string, [patch]: [Record<string, unknown>]) => {
+      expect(method).toBe('settings');
+      if (fail) throw Error('保存失败');
+      changes.push(patch);
+    },
+  } as unknown as WebUiPanelContext);
+  const root = editor.box;
+  document.body.append(root);
+  const tick = () => new Promise(r => setTimeout(r, 0));
+  const click = async (text: string) => {
+    [...root.querySelectorAll('button')].find(b => b.textContent === text)!.click();
+    await tick();
+  };
+  try {
+    editor.render({});
+    const [enabled, builtin] = root.querySelectorAll<HTMLInputElement>('input[type=checkbox]');
+    expect(enabled.checked).toBe(false);
+    enabled.click();
+    await tick();
+    expect(changes.at(-1)).toEqual({ 'worlds.socialmedia.deFishEnabled': true });
+    builtin.click();
+    await tick();
+    expect(changes.at(-1)).toEqual({ 'worlds.socialmedia.deFishDisabled': [VOICE_RULES[0].id] });
+    const [phrase, advice] = root.querySelectorAll<HTMLInputElement>('input[type=text]');
+    const template = root.querySelector<HTMLTextAreaElement>('[aria-label="给 Agent 的校准请求"]')!;
+    expect(template.readOnly).toBe(true);
+    expect(template.value).toContain('正常例外');
+    expect(template.value).toContain('发言意愿');
+    const saved = changes.length;
+    advice.value = '永远不要用括号';
+    advice.dispatchEvent(new Event('input', { bubbles: true }));
+    expect(root.textContent).toContain('连合适的表达也避开');
+    expect(changes).toHaveLength(saved);
+    phrase.value = '我接住了';
+    advice.value = '直接回应感受';
+    advice.dispatchEvent(new Event('input', { bubbles: true }));
+    expect(root.textContent).not.toContain('连合适的表达也避开');
+    editor.render({ deFishEnabled: true, deFishDisabled: [VOICE_RULES[0].id] });
+    expect(phrase.value).toBe('我接住了');
+    await click('添加规则');
+    expect(changes.at(-1)).toEqual({ 'worlds.socialmedia.deFishCustom': [{ phrase: '我接住了', advice: '直接回应感受' }] });
+    const sample = root.querySelector<HTMLInputElement>('input[placeholder*="无限能源"]')!;
+    const before = changes.length;
+    sample.value = '我接住了';
+    sample.dispatchEvent(new Event('input', {bubbles:true}));
+    expect(root.textContent).toContain('仅本句参考，合适可保留。直接回应感受');
+    expect(changes).toHaveLength(before);
+    await click('编辑');
+    advice.value = '接球除外';
+    await click('保存修改');
+    expect(root.textContent).toContain('接球除外');
+    phrase.value = '我认';
+    advice.value = '不用先表态';
+    await click('添加规则');
+    await click('上移');
+    expect(changes.at(-1)?.['worlds.socialmedia.deFishCustom']).toEqual([
+      { phrase: '我认', advice: '不用先表态' }, { phrase: '我接住了', advice: '接球除外' },
+    ]);
+    await click('删除');
+    await click('确认删除');
+    expect(changes.at(-1)?.['worlds.socialmedia.deFishCustom']).toEqual([{ phrase: '我接住了', advice: '接球除外' }]);
+    fail = true;
+    enabled.click();
+    await tick();
+    expect(enabled.checked).toBe(true);
+    expect(root.textContent).toContain('保存失败');
+  } finally { controller.abort(); root.remove(); }
 });

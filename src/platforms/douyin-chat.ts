@@ -7,26 +7,32 @@ export interface GroupBinding {
   accountId?: string;
 }
 const groupTitle = '[class*="StackChatHeadertitle"]';
+const groupMemberCount = /[(（]\d+[)）]\s*$/;
+export async function openDouyinMessagePanel(page: Page) {
+  const rows = page.locator('[class~="conversationConversationItemwrapper"]').filter({ visible: true });
+  const search = page.getByPlaceholder('搜索', { exact: true })
+    .or(page.getByRole('textbox', { name: '搜索', exact: true })).filter({ visible: true });
+  const ready = rows.or(search).first();
+  if (!(await ready.isVisible())) {
+    const label = page.getByText('消息', { exact: true }).filter({ visible: true });
+    const entry = page.locator('[data-e2e="something-button"]').filter({ has: label }).filter({ visible: true });
+    await entry.or(label).first().waitFor({ timeout: 25000 });
+    const trigger = (await entry.count()) === 1 ? entry : label.first();
+    for (let attempt = 0; attempt < 3 && !(await ready.isVisible()); attempt++) {
+      await trigger.evaluate((node) => (node as HTMLElement).click());
+      await ready.waitFor({ timeout: 5000 }).catch(() => {});
+    }
+  }
+  if (!(await ready.isVisible())) throw Error('抖音会话列表未显示。');
+  return { rows, search };
+}
+
 export async function openDouyinGroup(page: Page, binding: GroupBinding) {
   const titles = page.locator(groupTitle).filter({ visible: true });
-  const current = await titles.allTextContents();
-  if (!binding.name || !current.some((t) => groupName(t) === binding.name)) {
-    const search = page.getByPlaceholder('搜索', { exact: true }).filter({ visible: true });
-    if (!(await search.count())) {
-      const entry = page
-        .locator('[data-e2e="something-button"]')
-        .filter({ has: page.getByText('消息', { exact: true }) })
-        .filter({ visible: true });
-      const fallback = page.getByText('消息', { exact: true }).filter({ visible: true });
-      if (page.url().startsWith('https://www.douyin.com/'))
-        await entry.waitFor({ state: 'visible', timeout: 25000 });
-      const trigger = (await entry.count()) === 1 ? entry : fallback.first();
-      for (let attempt = 0; attempt < 3 && !(await search.isVisible()); attempt++) {
-        await trigger.evaluate((node) => (node as HTMLElement).click());
-        await search.waitFor({ state: 'visible', timeout: 5000 }).catch(() => {});
-      }
-    }
-    await search.waitFor({ state: 'visible', timeout: 25000 });
+  const matchesGroup = (title: string) => groupMemberCount.test(title) && groupName(title) === binding.name;
+  if (!(await titles.allTextContents()).some(matchesGroup)) {
+    const { search } = await openDouyinMessagePanel(page);
+    await search.waitFor({ state: 'visible', timeout: 10000 });
     await search.fill(binding.name || binding.id);
     const groupHeader = page
       .locator('[class*="SearchPanelgroupheader"]')
@@ -53,10 +59,8 @@ export async function openDouyinGroup(page: Page, binding: GroupBinding) {
     await candidates[0].evaluate((node) => (node as HTMLElement).click());
   }
   await page.locator('[contenteditable=true]').waitFor({ state: 'visible', timeout: 12000 });
-  const header = (await page.locator(groupTitle).filter({ visible: true }).allTextContents()).find(
-    (t) => groupName(t) === binding.name,
-  );
-  if (!header || !/[(（]\d+[)）]/.test(header)) throw Error('当前会话未核实为指定群聊，停止操作。');
+  const header = (await titles.allTextContents()).find(matchesGroup);
+  if (!header) throw Error('当前会话未核实为指定群聊，停止操作。');
   return { title: header.trim(), name: groupName(header) };
 }
 function groupName(title: string) {

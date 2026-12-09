@@ -141,7 +141,12 @@ export function withinActiveHours(hours: typeof DEFAULT_ACTIVE_HOURS | undefined
   return hours.start < hours.end ? time >= hours.start && time < hours.end : time >= hours.start || time < hours.end;
 }
 
+export const DE_FISH_RULE_IDS = ['verdict', 'ack', 'structure', 'aside', 'repeat', 'explain', 'metaphor', 'context'] as const;
+
 export interface SocialMediaConfigSection {
+  deFishEnabled?: boolean;
+  deFishDisabled?: string[];
+  deFishCustom?: { phrase: string; advice: string }[];
   activeHours?: typeof DEFAULT_ACTIVE_HOURS;
   focus: FocusConfig;
   enabled: boolean;
@@ -151,6 +156,7 @@ export interface SocialMediaConfigSection {
   publicAccounts?: Partial<Record<typeof POST_PLATFORMS[number], string>>;
   media: { ffmpegFile: string; maxFrames: number } & Partial<ResourceConfig>;
   browser: { executableFile: string; background: boolean };
+  douyinIntake?: { mentions?: boolean; shares?: boolean; ownerChat?: boolean; ownerChatMode?: 'fast' | 'light' };
   douyinBrowser?: {
     executableFile: string;
     background: boolean;
@@ -167,7 +173,15 @@ export function douyinOperationBudgetMs(seconds?: number) {
   return douyinPageWaitMs(seconds) * 3 + 30000;
 }
 export const SOCIALMEDIA_SECRET = 'SOCIALMEDIA_BILIBILI_COOKIE';
+export function douyinOwnerChatInterval(config: SocialMediaConfigSection['douyinIntake']) {
+  return config?.ownerChatMode === 'fast' ? 12 : 30;
+}
+
 export const SOCIALMEDIA_DEFAULTS: SocialMediaConfigSection = {
+  douyinIntake: { ownerChatMode: 'light' },
+  deFishEnabled: false,
+  deFishDisabled: [],
+  deFishCustom: [],
   enabled: false,
   focus: {
     outsideReplyLimit: 5,
@@ -261,8 +275,23 @@ export const SOCIALMEDIA_CONFIG_GROUP: ConfigGroup = {
     title: '小鲸鱼爱冲浪',
     properties: {
       'worlds.socialmedia.experiments.corpus': { type: 'boolean', title: '语料学习' },
-      'worlds.socialmedia.experiments.practice': { type: 'boolean', title: '人格化练习', description: 'Gemini 网页陪练易风控，连续访问可能触发验证或限流。' },
-      'worlds.socialmedia.experiments.training': { type: 'boolean', title: '开始训练', description: '高消耗。空闲时持续发问、追问与复盘，消耗小K的模型用量及 Gemini 网页额度。建议短时开启。' },
+      'worlds.socialmedia.douyinIntake.mentions': {
+        type: 'boolean', title: '接收抖音评论 @（实验）',
+        description: '只接收官网证明的提及。核对原作品与原评论后交给小鲸鱼，重复和频繁提及会过滤。每次启动默认关闭。', 'x-hot': true,
+      },
+      'worlds.socialmedia.douyinIntake.ownerChat': {
+        type: 'boolean', title: '和主人抖音私信聊天（实验）',
+        description: '仅处理已绑定主人一对一会话中新收到的文字、视频卡和抖音表情。每条最多提交一次。每次启动默认关闭。', 'x-hot': true,
+      },
+      'worlds.socialmedia.douyinIntake.ownerChatMode': {
+        type: 'string', title: '私信检查方式', enum: ['fast', 'light'], 'x-hot': true,
+        description: '快速模式每轮间隔约 12 秒，在活跃时段复用后台网页。节能模式间隔约 30 秒，按浏览器设置释放网页。只有核对到新消息才交给模型。',
+      },
+      'worlds.socialmedia.douyinIntake.shares': {
+        type: 'boolean', title: '接收主人抖音私信分享的视频（实验）',
+        description: '使用抖音特别关注已绑定的主人账号，只读该一对一会话的新视频卡。需要原会话回复时开启「和主人抖音私信聊天」。每次启动默认关闭。', 'x-hot': true,
+      },
+      'worlds.socialmedia.deFishEnabled': { type: 'boolean', title: '去腥处理', description: '结合原话和近期口吻提醒，按场景精选表达素材，沿用发言流程，不另调模型。默认关闭，保存后持续生效。' },
       ...(PUBLIC_POST_TRIAL_ENABLED ? {
         'worlds.socialmedia.experiments.tieba': { type: 'boolean', title: '百度贴吧公开帖' },
         'worlds.socialmedia.experiments.xiaohongshu': { type: 'boolean', title: '小红书公开帖' },

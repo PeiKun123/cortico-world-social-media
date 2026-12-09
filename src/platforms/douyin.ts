@@ -1,5 +1,6 @@
 import { hideOwnedBrowserWindows } from './windows-browser.ts';
 import { douyinPageWaitMs, douyinOperationBudgetMs } from '../config.ts';
+import { readDouyinMentionNotices, readDouyinSharedCards, readDouyinOwnerMessages, replyDouyinOwner, type DouyinMention } from './douyin-incoming.ts';
 import { readDouyinGroup, sendDouyinGroup, type GroupBinding } from './douyin-chat.ts';
 import { browserCacheArgs, clearNetworkCache, officialCommentImage, readCommentImages } from '../resources.ts';
 import { MAX_VIDEO_FRAMES } from '../resource-policy.ts';
@@ -234,6 +235,8 @@ export class DouyinPlatform implements SocialPlatform {
   private pageData = new WeakMap<Page, Capture>();
   private commentGuardedPages = new WeakSet<Page>();
   private chatPage?: Page;
+  private chatPageLoadedAt = 0;
+  private ownerEmojiCatalog?: { account: string; at: number; names: string[] };
   private groupIdentityCache?: { context: BrowserContext; account: Account; at: number };
   private idleTimer?: ReturnType<typeof setTimeout>;
   private queue: Promise<unknown> = Promise.resolve();
@@ -266,6 +269,7 @@ export class DouyinPlatform implements SocialPlatform {
       load(): DouyinVerificationCheckpoint | undefined;
       save(value?: DouyinVerificationCheckpoint): void;
     },
+    private keepOwnerChatWarm: () => boolean = () => false,
   ) {}
   private timeoutMs() {
     return douyinPageWaitMs(this.pageWaitSeconds());
@@ -659,16 +663,26 @@ export class DouyinPlatform implements SocialPlatform {
         ctx = await this.launch(visible);
         this.operationStage = '创建页面';
         if (kind === 'chat') {
-          if (!this.chatPage || this.chatPage.isClosed()) this.chatPage = await ctx.newPage();
+          if (!this.chatPage || this.chatPage.isClosed()) {
+            this.chatPage = ctx.pages().find(tab => tab.url() === 'about:blank') ?? await ctx.newPage();
+            this.chatPageLoadedAt = 0;
+            await this.chatPage.route('**/*', route => {
+              const request = route.request(), kind = request.resourceType();
+              const recommendationMedia = kind === 'media' || (kind === 'image' && !/\/obj\/|emoji|emoticon|sticker/i.test(request.url()));
+              return this.keepOwnerChatWarm() && recommendationMedia ? route.abort() : route.continue();
+            });
+          }
           p = this.chatPage;
           if (!this.background()) await p.bringToFront();
         } else {
-          p = kind === 'send' ? await ctx.newPage() : ctx.pages()[0] || (await ctx.newPage());
+          p = kind === 'send' ? await ctx.newPage() : ctx.pages().find(tab => tab !== this.chatPage) ?? await ctx.newPage();
           await this.guardCommentPage(p);
         }
         combined.throwIfAborted();
         await this.hideCompatibleContext(ctx);
-        this.requestedPages.set(p, url);
+        const warmChat = kind === 'chat' && this.keepOwnerChatWarm();
+        const destination = warmChat ? ORIGIN + '/user/self?showTab=post' : url;
+        this.requestedPages.set(p, destination);
         p.setDefaultTimeout(this.timeoutMs());
         let data = this.pageData.get(p);
         if (!data) {
@@ -677,7 +691,10 @@ export class DouyinPlatform implements SocialPlatform {
         }
         this.operationStage = '打开网页';
         const recheckingOriginal = kind === 'main' && this.verificationReturnUrl === this.verificationUrl(url);
-        if (p.url() !== url || url === ORIGIN + '/user/self' || recheckingOriginal) {
+        const current = new URL(p.url());
+        const onWarmChat = warmChat && current.origin === ORIGIN && current.pathname === '/user/self';
+        const refreshWarm = warmChat && Date.now() - this.chatPageLoadedAt >= 35000;
+        if ((!onWarmChat && p.url() !== destination) || refreshWarm || url === ORIGIN + '/user/self' || recheckingOriginal) {
           data.searchEvidence = undefined;
           data.creators.clear();
           data.videos.clear();
@@ -686,7 +703,8 @@ export class DouyinPlatform implements SocialPlatform {
           data.rows = [];
           data.pages = [];
           data.self = undefined;
-          await p.goto(url, { waitUntil: 'domcontentloaded', timeout: this.timeoutMs() });
+          await p.goto(destination, { waitUntil: 'domcontentloaded', timeout: this.timeoutMs() });
+          if (kind === 'chat') this.chatPageLoadedAt = Date.now();
         }
         if (new URL(p.url()).origin !== ORIGIN)
           throw new PlatformError('官网跳转到了未支持的地址，停止本次操作。', 'rejected');
@@ -721,21 +739,25 @@ export class DouyinPlatform implements SocialPlatform {
         combined.removeEventListener('abort', abort);
         if (kind === 'send' && p && !p.isClosed()) await p.close().catch(() => {});
         if (ctx) {
-          if (this.releaseAfterTask() || combined.aborted || this.stopped || !this.enabled())
+          const warm = this.keepOwnerChatWarm() && Boolean(this.chatPage && !this.chatPage.isClosed());
+          if ((this.releaseAfterTask() && !warm) || combined.aborted || this.stopped || !this.enabled()) {
             await ctx.close().catch(() => {});
-          else if (this.groupListening()) {
-            for (const tab of ctx.pages())
-              await tab
-                .locator('video,audio')
-                .evaluateAll((nodes) => nodes.forEach((n) => (n as HTMLMediaElement).pause()))
-                .catch(() => {});
           } else {
-            const ownedContext = ctx;
-            this.idleTimer = setTimeout(() => {
-              if (this.context === ownedContext && !this.loginOpen)
-                void ownedContext.close().catch(() => {});
-            }, 30000);
-            this.idleTimer.unref();
+            if (warm && this.releaseAfterTask() && kind === 'main' && p && !p.isClosed())
+              await p.close().catch(() => {});
+            if (this.groupListening() || warm) {
+              for (const tab of ctx.pages())
+                await tab.locator('video,audio').evaluateAll(nodes => nodes.forEach(node =>
+                  (node as HTMLMediaElement).pause())).catch(() => {});
+            }
+            if (!this.groupListening() || (warm && this.releaseAfterTask())) {
+              const ownedContext = ctx;
+              this.idleTimer = setTimeout(() => {
+                if (this.context === ownedContext && !this.loginOpen)
+                  void ownedContext.close().catch(() => {});
+              }, 30000);
+              this.idleTimer.unref();
+            }
           }
         }
       }
@@ -811,10 +833,10 @@ export class DouyinPlatform implements SocialPlatform {
     data.self = (await this.pageSelf(p)) ?? data.self;
     return Boolean(data.self);
   }
-  private async groupIdentity(page: Page, force = false): Promise<Account> {
+  private async groupIdentity(page: Page, force = false, maxAgeMs = 120000): Promise<Account> {
     const ctx = page.context(),
       cached = this.groupIdentityCache;
-    if (!force && cached?.context === ctx && Date.now() - cached.at < 120000) return cached.account;
+    if (!force && cached?.context === ctx && Date.now() - cached.at < maxAgeMs) return cached.account;
     const check = await ctx.newPage(),
       identity = this.capture(check);
     try {
@@ -836,6 +858,72 @@ export class DouyinPlatform implements SocialPlatform {
       await check.close().catch(() => {});
       if (!this.background()) await page.bringToFront();
     }
+  }
+
+  async incomingMentions(accountId: string, signal?: AbortSignal) {
+    return this.visit(ORIGIN + '/jingxuan', async p => {
+      if ((await this.groupIdentity(p)).id !== accountId)
+        throw new PlatformError('抖音当前账号和已连接账号不同，停止接收提及。', 'auth');
+      await this.dismiss(p);
+      return readDouyinMentionNotices(p);
+    }, signal);
+  }
+
+  async incomingShares(accountId: string, peer: string, signal?: AbortSignal) {
+    return this.visit(ORIGIN + '/jingxuan', async p => {
+      if ((await this.groupIdentity(p)).id !== accountId)
+        throw new PlatformError('抖音当前账号和已连接账号不同，停止接收分享。', 'auth');
+      await this.dismiss(p);
+      return readDouyinSharedCards(p, peer);
+    }, signal, false, 75000, 'chat');
+  }
+
+  async incomingOwnerChat(account: string, peer: string, signal?: AbortSignal) {
+    return this.visit(ORIGIN + '/jingxuan', async p => {
+      if ((await this.groupIdentity(p)).id !== account)
+        throw new PlatformError('抖音当前账号与主人私信绑定不符。', 'auth');
+      await this.dismiss(p);
+      this.operationStage = '打开主人私信会话';
+      try {
+        const previous = this.ownerEmojiCatalog;
+        const refresh = previous?.account !== account || Date.now() - previous.at > 15 * 60000;
+        const chat = await readDouyinOwnerMessages(p, peer, refresh);
+        if (refresh || chat.emojiCatalog?.length)
+          this.ownerEmojiCatalog = { account, at: Date.now(), names: chat.emojiCatalog ?? [] };
+        return { ...chat, emojiCatalog: this.ownerEmojiCatalog?.account === account ? this.ownerEmojiCatalog.names : [] };
+      } catch (error) {
+        const detail = error instanceof Error ? error.message.split('\n')[0] : '网页未就绪';
+        throw new PlatformError('暂时读不到主人私信：' + detail, 'network');
+      }
+    }, signal, false, 75000, 'chat');
+  }
+
+  async sendOwnerChat(binding: {
+    account: string; peer: string; conversation: string; messageId: string;
+  }, draft: string, reserve: () => void, signal?: AbortSignal) {
+    return this.visit(ORIGIN + '/jingxuan', async p => {
+      if ((await this.groupIdentity(p, false, 25000)).id !== binding.account)
+        throw new PlatformError('抖音登录账号已变化，未发送。', 'auth');
+      await this.dismiss(p);
+      this.operationStage = '在主人私信会话核对并提交';
+      try {
+        return await replyDouyinOwner(p, binding, draft, reserve,
+          this.ownerEmojiCatalog?.account === binding.account ? this.ownerEmojiCatalog.names : undefined);
+      } catch (error) {
+        throw new PlatformError('主人私信未提交：' + (error instanceof Error ? error.message.split('\n')[0] : '网页未就绪'), 'network');
+      }
+    }, signal, false, 75000, 'chat');
+  }
+
+  async incomingComment(notice: DouyinMention, signal?: AbortSignal): Promise<PublicComment | undefined> {
+    return this.visit(playerUrl(notice.oid), async (p, data) => {
+      await this.commentArea(p, data, notice.oid);
+      const find = () => data.rows.find(c => c.id === notice.cid && c.target.oid === notice.oid &&
+        c.target.parent === notice.cid && c.authorId === notice.sender);
+      for (let page = 0; page < 2 && !find(); page++)
+        if (!(await this.scrollComments(p, data, notice.oid, 3000))) break;
+      return find();
+    }, signal);
   }
 
   async readGroup(binding: GroupBinding, signal?: AbortSignal) {

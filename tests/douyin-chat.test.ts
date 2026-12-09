@@ -21,6 +21,7 @@ describe.skipIf(!findBrowserExecutable())('Douyin group destination boundaries',
   it('opens only the group result when an owner contact has the same highlighted name', async () => {
     const page = await fixture();
     try {
+      await page.locator('#chat').evaluate(el => { el.innerHTML = '<div class="StackChatHeadertitle">测试群</div>'; });
       expect(await openDouyinGroup(page, { id: '123456', name: '测试群' })).toMatchObject({
         name: '测试群',
       });

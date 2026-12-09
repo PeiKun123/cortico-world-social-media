@@ -2,11 +2,58 @@ import { POST_PLATFORMS, profileId, tiebaForumNames } from './public-post-policy
 import { parseGroupList } from './group-policy.ts';
 import { parseFocusAccount } from './focus.ts';
 import { coerceGroupValues, setByPath } from 'cortico/core/config-schema.ts';
-import { clockTime, SOCIALMEDIA_CONFIG_GROUP, type SocialMediaConfigSection } from './config.ts';
+import { clockTime, DE_FISH_RULE_IDS, SOCIALMEDIA_CONFIG_GROUP, type SocialMediaConfigSection } from './config.ts';
+
+function ruleText(value: unknown, limit: number) {
+  if (typeof value !== 'string' || /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(value) ||
+      !value.trim() || Array.from(value.trim()).length > limit)
+    throw Error('短语和建议须为单行文字，短语最多 24 字，建议最多 36 字。');
+  return value.trim();
+}
+
+// Cortico's generic array editor accepts only numeric pairs. Validate these lists
+// in the World panel and persist ordinary arrays so an empty list clears old entries.
+function takeStyleLists(raw: Record<string, unknown>): Partial<SocialMediaConfigSection> {
+  const patch: Partial<SocialMediaConfigSection> = {};
+  const disabled = 'worlds.socialmedia.deFishDisabled';
+  const custom = 'worlds.socialmedia.deFishCustom';
+  if (Object.hasOwn(raw, disabled)) {
+    const ids = raw[disabled];
+    if (!Array.isArray(ids) || ids.length > DE_FISH_RULE_IDS.length ||
+        new Set(ids).size !== ids.length || !ids.every(id => DE_FISH_RULE_IDS.includes(id)))
+      throw Error('请选择有效且不重复的去腥规则。');
+    patch.deFishDisabled = [...ids];
+    delete raw[disabled];
+  }
+  if (Object.hasOwn(raw, custom)) {
+    const rows = raw[custom];
+    if (!Array.isArray(rows) || rows.length > 30) throw Error('自定义去腥规则最多 30 条。');
+    const seen = new Set<string>();
+    patch.deFishCustom = rows.map(row => {
+      const phrase = ruleText(row?.phrase, 24);
+      const advice = ruleText(row?.advice, 36);
+      if (seen.has(phrase)) throw Error('同一短语只需填写一次。');
+      seen.add(phrase);
+      return { phrase, advice };
+    });
+    delete raw[custom];
+  }
+  return patch;
+}
+
 export function settingsPatch(input: unknown): Partial<SocialMediaConfigSection> {
   if (!input || typeof input !== 'object' || Array.isArray(input)) throw Error('设置格式无效');
   const raw = { ...input } as Record<string, unknown>,
     props = SOCIALMEDIA_CONFIG_GROUP.schema.properties;
+  const patch: Record<string, unknown> = takeStyleLists(raw);
+  // Old installs can still have these flags set. Permit the startup reset only.
+  for (const name of ['practice', 'training']) {
+    const key = 'worlds.socialmedia.experiments.' + name;
+    if (raw[key] === false) {
+      setByPath(patch, 'experiments.' + name, false);
+      delete raw[key];
+    }
+  }
   for (const [key, value] of Object.entries(raw)) {
     if (!Object.hasOwn(props, key)) throw Error('不允许修改此设置：' + key);
     const p = props[key];
@@ -40,7 +87,6 @@ export function settingsPatch(input: unknown): Partial<SocialMediaConfigSection>
   if (typeof groups === 'string') parseGroupList(groups);
   const checked = coerceGroupValues(SOCIALMEDIA_CONFIG_GROUP, raw);
   if ('error' in checked) throw Error(checked.error);
-  const patch: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(checked.values))
     setByPath(patch, key.slice('worlds.socialmedia.'.length), value);
   return patch;

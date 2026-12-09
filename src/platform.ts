@@ -59,6 +59,7 @@ export interface PreparationNote {
 }
 export interface InboxItem {
   ownerAutoReply?: boolean;
+  douyinIntake?: true;
   imageCount?: number;
   id: string;
   platform: string;

@@ -8,13 +8,12 @@ import { ExpressionLog } from '../src/expression.ts';
 import { SocialStore } from '../src/store.ts';
 import { SocialMediaWorld } from '../src/world.ts';
 import { Roaming } from '../src/roaming.ts';
-import type { PracticeTeacher } from '../src/platforms/gemini-practice.ts';
 
 const directories: string[] = [];
 afterEach(() => {
   for (const dir of directories.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
-function setup(teacher: PracticeTeacher) {
+function setup() {
   const dir = mkdtempSync(join(tmpdir(), 'socialmedia-expression-'));
   directories.push(dir);
   const cfg = structuredClone(SOCIALMEDIA_DEFAULTS);
@@ -25,27 +24,19 @@ function setup(teacher: PracticeTeacher) {
       if (patch.experiments) Object.assign(cfg.experiments!, patch.experiments);
     },
   } as unknown as WorldContext<typeof cfg>;
-  const world = new SocialMediaWorld(ctx, async () => { throw Error('Unexpected social request'); }, teacher);
+  const world = new SocialMediaWorld(ctx, async () => { throw Error('Unexpected social request'); });
   const events: Array<{ text: string }> = [];
   const range = vi.fn<() => Array<{ type: string; meta?: { ownerComment: boolean } }>>(() => []);
   Object.assign(world, { host: { store: { range }, pushEvent: async (event: { text: string }) => { events.push(event); } } });
   const invoke = world.webUi().invoke!;
-  const invite = async () => {
-    await invoke('settings', 'expressionInvite', []);
-    return events.at(-1)!.text.match(/offerId=([\w-]+)/)![1];
-  };
   const tool = async (args: Record<string, unknown>, instance = world) => {
     const result = await instance.tools().find(entry => entry.name === 'socialmedia_expression')!.handler(args, {} as never);
     return typeof result === 'string' ? { text: result } : result;
   };
-  return { cfg, ctx, invoke, tool, invite, events, range, world };
+  return { cfg, ctx, invoke, tool, events, range, world };
 }
 it('requires explicit platform opt-in even when legacy public-post settings were enabled', async () => {
-  const teacher: PracticeTeacher = {
-    openLogin: async () => {}, close: async () => {}, verifyConversation: async (url) => url,
-    practice: async () => {},
-  };
-  const { cfg, invoke, tool, world } = setup(teacher);
+  const { cfg, invoke, tool, world } = setup();
   Object.assign(cfg.experiments!, { tieba: true, xiaohongshu: true });
   const expression = world.tools().find(entry => entry.name === 'socialmedia_expression')!;
   expect(JSON.stringify(expression.parameters)).toMatch(/publicSearch/);
@@ -55,18 +46,8 @@ it('requires explicit platform opt-in even when legacy public-post settings were
     await expect(invoke('settings', 'expressionReadPost', [platform])).rejects.toThrow('公开阅读已关闭');
   }
 });
-it('uses an exact public excerpt, submits only that excerpt, and retrieves only approved advice after reopening', async () => {
-  const sent: string[] = [];
-  const teacher: PracticeTeacher = {
-    openLogin: async () => {}, close: async () => {}, verifyConversation: async (url) => url,
-    practice: async (url, first, second, _signal, report) => {
-      expect(url).toBe('https://gemini.google.com/app/teaching');
-      sent.push(first);
-      report('把空泛的感叹换成对一个动作的观察。');
-      if (second) { sent.push(second); report('新题：看到一段慢慢整理积木的视频，你怎么接话？'); }
-    },
-  };
-  const { cfg, ctx, invoke, tool, invite } = setup(teacher);
+it('keeps exact public samples while retiring all teacher actions even with stale settings', async () => {
+  const {cfg, ctx, invoke, tool, world, events} = setup();
   const store = new SocialStore(join(ctx.dataDir, 'socialmedia'));
   store.rememberVideo({ aid: '9', id: '9', title: '样片话题', url: 'https://www.bilibili.com/video/av9' });
   const target = { oid: '9', type: 1, root: '7', parent: '7' };
@@ -76,145 +57,12 @@ it('uses an exact public excerpt, submits only that excerpt, and retrieves only 
   cfg.experiments!.corpus = true;
   expect(await tool({ ...sampleArgs, quote: '模型编造的句子' })).toMatchObject({ failed: true });
   const sample = JSON.parse((await tool(sampleArgs)).text).item;
-  await expect(invoke('settings', 'expressionInvite', [])).rejects.toThrow('已关闭');
-  cfg.experiments!.practice = true;
-  await expect(invoke('settings', 'expressionInvite', [])).rejects.toThrow('请先绑定');
-  await invoke('settings', 'expressionBind', ['https://gemini.google.com/app/teaching']);
-  const offerId = await invite();
-  expect(await tool({ action: 'chat', offerId, message: '联系我 test@example.com' })).toMatchObject({ failed: true });
-  const chat = await tool({ action: 'chat', offerId, message: '怎么接一句才自然？', sampleId: sample.id, followup: true });
-  const { id } = JSON.parse(chat.text);
-  expect(await tool({ action: 'chat', offerId, message: '重复发' })).toMatchObject({ failed: true });
-  const row = JSON.parse((await tool({ action: 'practice', id })).text);
-  expect(row).toMatchObject({ status: 'review', feedback: expect.arrayContaining([expect.stringContaining('新题')]) });
-  expect(sent).toHaveLength(2);
-  expect(sent[0]).toContain('停了一秒才转身');
-  expect(sent.every(message => message.startsWith('我是一个在练中文口语和聊天语感的 AI。'))).toBe(true);
-  expect(sent[0]).not.toMatch(/私人备忘|bilibili\.com|公开作者/);
-  await expect(invoke('settings', 'expressionAdopt', [row.id, true])).rejects.toThrow('等小K完成');
-  await tool({ action: 'reflect', id: row.id, choice: '选具体动作，保留原先的惊讶', lesson: '具体动作比空泛称赞更自然', newQuestion: '积木视频怎么接话', newAnswer: '摆到最后那块才发现颜色能拼成一条线。' });
-  expect(JSON.parse((await tool({ action: 'handbook' })).text).items).toEqual([]);
-  await invoke('settings', 'expressionAdopt', [row.id, true]);
-  const reopened = new SocialMediaWorld(ctx, fetch, teacher);
-  expect(JSON.parse((await tool({ action: 'handbook', query: '具体动作' }, reopened)).text).items)
-    .toMatchObject([{ id: row.id, source: expect.stringContaining('av9') }]);
-  await reopened.webUi().invoke!('settings', 'expressionAdopt', [row.id, false]);
-  expect(JSON.parse((await tool({ action: 'handbook' }, reopened)).text).items).toEqual([]);
-});
-it('turning practice off aborts a running round and prevents a follow-up', async () => {
-  let begin!: () => void;
-  const started = new Promise<void>(resolve => { begin = resolve; });
-  let followup = false;
-  const teacher: PracticeTeacher = {
-    openLogin: async () => {}, close: async () => {}, verifyConversation: async (url) => url,
-    practice: async (_url, _first, _second, signal, report) => {
-      report('点评');
-      begin();
-      await new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true }));
-      signal.throwIfAborted();
-      followup = true;
-    },
-  };
-  const { cfg, invoke, invite, tool } = setup(teacher);
-  cfg.experiments!.practice = true;
-  await invoke('settings', 'expressionBind', ['https://gemini.google.com/app/teaching']);
-  const offerId = await invite();
-  const { id } = JSON.parse((await tool({ action: 'chat', offerId, message: '这个停顿真有意思' })).text);
-  await started;
-  await invoke('settings', 'settings', [{ 'worlds.socialmedia.experiments.practice': false }]);
-  const snapshot = await invoke('settings', 'expressionList', []);
-  expect(snapshot).toMatchObject({ practices: [{ id, status: 'paused', feedback: ['点评'] }] });
-  expect(followup).toBe(false);
-  await expect(invoke('settings', 'expressionInvite', [])).rejects.toThrow('已关闭');
-});
-it('starts continuous training automatically, waits for private chat, and follows up in the same thread', async () => {
-  const sent: Array<{ url: string; message: string }> = [];
-  const teacher: PracticeTeacher = {
-    openLogin: async () => {}, close: async () => {}, verifyConversation: async url => url,
-    practice: async (url, message, _followup, _signal, report) => {
-      sent.push({ url, message });
-      report('第' + sent.length + '条回复');
-    },
-  };
-  const { cfg, invoke, events, range, tool, world } = setup(teacher);
-  const state = world as unknown as { trainingReadyAt: number; maybeOfferPractice(): Promise<void> };
-  const url = 'https://gemini.google.com/app/teaching';
-  cfg.experiments!.practice = true;
-  await invoke('settings', 'expressionBind', [url]);
-  await state.maybeOfferPractice();
-  expect(events).toHaveLength(0);
-  cfg.experiments!.training = true;
-  range.mockReturnValueOnce([{ type: 'qq.message' }]);
-  await state.maybeOfferPractice();
-  expect(events).toHaveLength(0);
-  await state.maybeOfferPractice();
-  const offerId = events.at(-1)!.text.match(/offerId=([\w-]+)/)![1];
-  const { id } = JSON.parse((await tool({ action: 'chat', offerId, message: '怎么自然接话？' })).text);
-  await state.maybeOfferPractice();
-  expect(events.at(-1)!.text).toContain('step=1');
-  range.mockReturnValueOnce([{ type: 'console.message' }]);
-  expect(await tool({ action: 'continue', id, step: 1, message: '可以给个具体例子吗？' })).toMatchObject({ failed: true });
-  expect(sent).toHaveLength(1);
-  await state.maybeOfferPractice();
-  expect(events.at(-1)!.text).toContain('step=1');
-  range.mockReturnValueOnce([{ type: 'socialmedia.comment', meta: { ownerComment: true } }]);
-  expect(await tool({ action: 'continue', id, step: 1, message: '等主人评论处理完再问' })).toMatchObject({ failed: true });
-  expect(sent).toHaveLength(1);
-  await state.maybeOfferPractice();
-  for (const [i, message] of ['可以给个具体例子吗？', '换成我这句自然吗？', '朋友只是随口说一句又怎么接？'].entries()) {
-    const step = i + 1;
-    expect(await tool({ action: 'continue', id, step, message })).not.toMatchObject({ failed: true });
-    expect(await tool({ action: 'continue', id, step, message })).toMatchObject({ failed: true });
-    await state.maybeOfferPractice();
-  }
-  expect(sent.map(item => item.url)).toEqual([url, url, url, url]);
-  expect(events.at(-1)!.text).toContain('收尾阶段');
-  const row = JSON.parse((await tool({ action: 'practice', id })).text);
-  expect(row.followups).toHaveLength(3);
-  expect(row.feedback).toHaveLength(4);
-  expect(await tool({ action: 'continue', id, step: 4, message: '第五条' })).toMatchObject({ failed: true });
-  expect(JSON.parse((await tool({ action: 'reflect', id, choice: '接具体动作', lesson: '先接最后一句', newQuestion: '怎么接别人聊做饭', newAnswer: '你那个面包边是不是烤得脆脆的？' })).text).status).toContain('训练自动继续');
-  expect(JSON.parse((await tool({ action: 'handbook' })).text).items).toEqual([]);
-  const assess = { action: 'assess', id, verdict: 'keep', reason: '新场景中也能接住对方的细节' };
-  expect(await tool(assess)).toMatchObject({ failed: true });
-  world.onHandoffEnded();
-  expect(events.at(-1)!.text).toContain(id);
-  expect(await tool(assess)).not.toMatchObject({ failed: true });
-  expect(await tool(assess)).toMatchObject({ failed: true });
-  expect(JSON.parse((await tool({ action: 'handbook' })).text).items).toMatchObject([{ id }]);
-  await invoke('settings', 'expressionAdopt', [id, false]);
-  world.onHandoffEnded();
-  expect(await tool(assess)).toMatchObject({ failed: true });
-  expect(JSON.parse((await tool({ action: 'handbook' })).text).items).toEqual([]);
-  state.trainingReadyAt = 0;
-  await state.maybeOfferPractice();
-  expect(events.at(-1)!.text).toContain('offerId=');
-});
-it('stops background training when the continuous switch is turned off', async () => {
-  let started!: () => void;
-  const waiting = new Promise<void>(resolve => { started = resolve; });
-  const teacher: PracticeTeacher = {
-    openLogin: async () => {}, close: async () => {}, verifyConversation: async url => url,
-    practice: async (_url, _message, _followup, signal) => {
-      started();
-      await new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true }));
-      signal.throwIfAborted();
-    },
-  };
-  const { cfg, invoke, events, tool, world } = setup(teacher);
-  const state = world as unknown as { maybeOfferPractice(): Promise<void>; practiceWork?: Promise<void> };
-  cfg.experiments!.practice = true;
-  await invoke('settings', 'expressionBind', ['https://gemini.google.com/app/teaching']);
-  cfg.experiments!.training = true;
-  await state.maybeOfferPractice();
-  const offerId = events.at(-1)!.text.match(/offerId=([\w-]+)/)![1];
-  await tool({ action: 'chat', offerId, message: '聊聊怎么开场。' });
-  await waiting;
-  await invoke('settings', 'settings', [{ 'worlds.socialmedia.experiments.training': false }]);
-  await state.practiceWork;
-  await state.maybeOfferPractice();
-  expect(events).toHaveLength(1);
-  expect(await invoke('settings', 'expressionList', [])).toMatchObject({ practices: [{ status: 'paused' }] });
+  expect(sample.quote).toBe('停了一秒才转身');
+  Object.assign(cfg.experiments!, {practice:true, training:true});
+  for (const action of ['chat','continue','reflect','assess','practice','handbook'])
+    expect(await tool({action})).toMatchObject({failed:true});
+  expect(world.chatExpressionCue('你好')).toBeNull();
+  expect(events).toEqual([]);
 });
 it('uses existing roaming counts while diversifying replies and recognizing a cross-platform duplicate', () => {
   const dir = mkdtempSync(join(tmpdir(), 'socialmedia-diversity-'));
@@ -297,21 +145,33 @@ it('honors corpus weight and stops returning retained samples from a disabled pl
   expect(log.samples()).toHaveLength(2);
 });
 
-it('applies only operator-approved scene advice to new QQ messages, including after reopening or archive; revocation takes effect immediately',async()=>{
- const {ctx,cfg,world,invoke}=setup({} as PracticeTeacher);
- cfg.experiments!.practice=true;
- const log=new ExpressionLog(join(ctx.dataDir,'socialmedia','expression.json'));
- const practice=log.begin('练习题：回应夸奖');
- log.update({...practice,status:'review',reflection:{lesson:'接住对方的谢意。',choice:'收下',newQuestion:'训练题',newAnswer:'训练答案'}});
- log.assess(practice.id,'keep','已评估');
- expect(world.chatExpressionCue('幸好有你！')).toBeNull();
- await invoke('settings','expressionChatUse',[practice.id,'praise','接下对方的谢意，用自己的口吻回应。']);
- await invoke('settings','expressionArchiveReviewed',[]);
- const restarted=new SocialMediaWorld(ctx);
- expect(restarted.chatExpressionCue('你可真靠谱！')).toContain('接下对方的谢意');
- expect(restarted.chatExpressionCue('你可真靠谱！')).not.toContain('训练答案');
- expect(restarted.chatExpressionCue('几点了')).toBeNull();
- expect(restarted.chatExpressionCue('她说你可真靠谱')).toBeNull();
- await restarted.webUi().invoke!('settings','expressionChatUse',[practice.id,null]);
- expect(restarted.chatExpressionCue('幸好有你')).toBeNull();
+it('with a parent, borrows at most one relevant note with its source and never injects a fixed script', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'socialmedia-context-'));
+  directories.push(dir);
+  const log = new ExpressionLog(join(dir, 'expression.json'));
+  const sample = { topic: '小作品', quote: '旧引文', url: 'https://tieba.baidu.com/p/1', platform: 'tieba' as const };
+  const note = '对方道谢时，可以告诉他究竟是哪一步帮上了忙。';
+  log.saveSample({ ...sample, note });
+  log.saveSample({ ...sample, platform: 'bilibili', url: 'https://www.bilibili.com/video/av2', note: '别人道谢时，熟人之间也可以开玩笑。' });
+  for (const [i, bad] of ['道谢时先领情，再回夸，最后收口', '收到感谢必须回复', '道谢格＝领情＋实物', '讲解原理时可从他们卡住的步骤讲起'].entries())
+    log.saveSample({ ...sample, quote: String(i), note: bad });
+  const weight = (id: string) => id === 'tieba' ? 2 : 1;
+  expect(log.references(weight, 'bilibili', '多亏你了，谢谢！')).toEqual([
+    { platform: sample.platform, topic: sample.topic, url: sample.url, lesson: note },
+  ]);
+  expect(log.references(id => Number(id === 'bilibili'), 'tieba', '谢谢啦')[0]?.platform).toBe('bilibili');
+  expect(log.references(weight, 'tieba', '能解释一下原理吗')[0]?.lesson).toContain('卡住');
+  for (const parent of ['', '慢了', '谢谢，能解释一下原理吗', '他说“谢谢”'])
+    expect(log.references(weight, 'tieba', parent)).toEqual([]);
+  expect(log.references(weight, 'tieba')).toHaveLength(3);
+  expect(log.samples()).toHaveLength(6);
+});
+
+it('keeps previous exercises readable without applying them to private chats', async () => {
+  const {ctx, invoke, world} = setup();
+  const log = new ExpressionLog(join(ctx.dataDir,'socialmedia','expression.json'));
+  log.begin('保留旧记录');
+  expect(await invoke('settings','expressionList',[])).toMatchObject({practices:[{original:'保留旧记录'}]});
+  await expect(invoke('settings','expressionBind',[])).rejects.toThrow();
+  expect(world.chatExpressionCue('谢谢')).toBeNull();
 });

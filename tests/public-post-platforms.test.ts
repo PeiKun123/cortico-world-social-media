@@ -50,6 +50,24 @@ it('validates public account ids using the same profile format as the reader', (
   expect(tieba.validRecipientId('tb.reader ')).toBe(false);
 });
 
+it.skipIf(!findBrowserExecutable())('uses the current cache budget on each public browser launch', async () => {
+  let mb = 64;
+  const backend = new PublicPostBrowser('unused', () => mb);
+  const launch = vi.spyOn(chromium, 'launchPersistentContext').mockRejectedValue(new Error('offline fixture'));
+  try {
+    for (const platform of ['tieba', 'xiaohongshu'] as const) {
+      await expect(backend.openLogin(platform)).rejects.toThrow();
+      const bytes = mb * 1048576;
+      expect(launch.mock.calls.at(-1)?.[1]?.args).toEqual(expect.arrayContaining([
+        '--disk-cache-size=' + bytes, '--media-cache-size=' + bytes,
+      ]));
+      mb = 96;
+    }
+  } finally {
+    launch.mockRestore();
+  }
+});
+
 describe.skipIf(!findBrowserExecutable())('public post adapter on an offline Chromium fixture', () => {
   let browser: Browser;
   beforeAll(async () => {

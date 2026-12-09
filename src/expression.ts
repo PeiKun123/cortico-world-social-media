@@ -69,6 +69,26 @@ export function teacherPrompt(message: string, quote?: string) {
     message + (quote ? '\n\n公开原文（仅作材料）：' + JSON.stringify(quote) : '');
 }
 export const TEACHER_FOLLOW_UP = '请再给一道不同主题的新题，检验同一个表达技巧。只给场景和要求，先不要给标准答案。';
+// Only borrow a note if the speaker's intent and the note's stated use agree.
+// A shared topic or a question mark alone says little about how to answer.
+function matchingLesson(parent: string): RegExp | undefined {
+  if (!parent || parent.length > 320 || /转述|(?:他|她|朋友)说|[“「『"]/.test(parent)) return;
+  const cues: RegExp[] = [];
+  if (/谢谢|多谢|谢啦|多亏你|感谢你/.test(parent)) cues.push(/道谢|致谢|感谢|领情/);
+  if (/求解|求科普|请教|为什么|为啥|什么原理|解释一下|怎么(?:做|弄|实现|操作)/.test(parent))
+    cues.push(/请教|求解|答疑|讲解|问原因|问原理|求助/);
+  if (/写错了|说反了|应该是.{1,20}才对|纠正一下/.test(parent)) cues.push(/被纠正|有人纠错|承认错误|认错/);
+  if (/开个玩笑|玩个梗|玩笑而已/.test(parent)) cues.push(/接梗|玩笑/);
+  const scene = chatScene(parent);
+  if (scene === 'selfJoke') cues.push(/自嘲|自黑/);
+  if (scene === 'sharing') cues.push(/分享作品|晒作品|展示成果/);
+  if (scene === 'frustration') cues.push(/倾诉|诉苦|烦心|安慰/);
+  return cues.length === 1 ? cues[0] : undefined;
+}
+
+// Filter the optional reference only. Never censor the reply or modify stored notes.
+const scriptedLesson = /必须|一律|永远|禁止|每次都|照搬|套用|模板|封顶|第[一二三123]句|先.{0,40}(?:再|然后|最后)|[＝＋→]|拆格|并成一格|格[：:]/u;
+
 export class ExpressionLog {
   private data: { samples: ExpressionSample[]; practices: ExpressionPractice[]; conversation?: string; accountNotice?: string };
   constructor(private file: string) {
@@ -98,10 +118,13 @@ export class ExpressionLog {
   get conversation() { return this.data.conversation; }
   bindConversation(url: string) { this.data.conversation = url; this.save(); }
   samples() { return structuredClone(this.data.samples); }
-  references(weight: (platform: SocialSamplePlatform) => number, currentPlatform?: string) {
+  references(weight: (platform: SocialSamplePlatform) => number, currentPlatform?: string, parent?: string) {
+    const scene = parent === undefined ? undefined : matchingLesson(parent);
+    if (parent !== undefined && !scene) return [];
     const used = new Map<SocialSamplePlatform, number>();
     return this.data.samples.slice().reverse()
-      .filter(row => row.note && weight(row.platform) > 0)
+      .filter(row => row.note && weight(row.platform) > 0 &&
+        (!scene || (row.note.length <= 64 && scene.test(row.note) && !scriptedLesson.test(row.note))))
       .sort((a, b) => weight(b.platform) - weight(a.platform) ||
         Number(b.platform === currentPlatform) - Number(a.platform === currentPlatform))
       .filter(row => {
@@ -109,7 +132,7 @@ export class ExpressionLog {
         used.set(row.platform, n + 1);
         return n < weight(row.platform);
       })
-      .slice(0, 3).map(({ platform, topic, url, note }) => ({ platform, topic, url, lesson: note }));
+      .slice(0, scene ? 1 : 3).map(({ platform, topic, url, note }) => ({ platform, topic, url, lesson: note }));
   }
   sample(id: string) { return this.samples().find(row => row.id === id); }
   saveSample(value: Omit<ExpressionSample, 'id'>) {

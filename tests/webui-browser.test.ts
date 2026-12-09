@@ -164,6 +164,8 @@ describe.skipIf(!findBrowserExecutable())('timeline in a real browser', () => {
         const w = window as any;
         w.testState.platforms = ['bilibili', 'douyin'].map(id => ({ id, enabled: true, posting: true }));
         w.testState.config.focus.allowMentions = true;
+        w.testState.config.douyinIntake = { ownerChat: true, ownerChatMode: 'fast' };
+        w.testState.douyinOwnerChat = { intervalSec: 12, checkedAt: Date.now(), lastReply: { status: 'sent', id: '42', at: Date.now() } };
         w.testState.biliMentions = {
           usedToday: 1, limit: 3,
           recent: [{ at: '2026-01-01T10:00:00Z', kind: 'dynamic', status: 'sent', name: '主人',
@@ -174,21 +176,28 @@ describe.skipIf(!findBrowserExecutable())('timeline in a real browser', () => {
       const side = page.locator('.sm-activity');
       const bili = side.getByRole('region', { name: '哔哩哔哩关注与动态' });
       const douyin = side.getByRole('region', { name: '抖音关注与动态' });
+      expect(await bili.isVisible()).toBe(false);
+      expect(await douyin.isVisible()).toBe(false);
+      await page.locator('.sm-routes [data-platform=bilibili]').click();
       await bili.getByText(/主动 @ 主人.*今日 1 \/ 3 次/).click();
       await bili.getByText('@主人 值得分享的内容').waitFor();
       expect(await bili.getByRole('link', { name: '打开原文' }).getAttribute('href')).toBe('https://t.bilibili.com/123');
-      expect(await douyin.isVisible()).toBe(true);
+      expect(await douyin.isVisible()).toBe(false);
       await page.locator('.sm-routes [data-platform=douyin]').click();
       expect(await bili.isVisible()).toBe(false);
       expect(await douyin.isVisible()).toBe(true);
+      await douyin.getByText('快速监听', { exact: true }).click();
+      expect(await douyin.getByText('抖音消息编号 42').isVisible()).toBe(true);
       await page.getByLabel('筛选平台').selectOption('tieba');
       expect(await douyin.isVisible()).toBe(false);
       expect(await side.getByText('平台未启用，暂无关注记录。', { exact: true }).filter({visible:true}).isVisible()).toBe(true);
       expect(await side.locator('.sm-capabilities').isVisible()).toBe(true);
       await page.getByRole('button', { name: '重置筛选' }).click();
       await page.evaluate(() => (window as any).refreshers.forEach((fn: () => void) => fn()));
+      expect(await bili.isVisible()).toBe(false);
+      expect(await douyin.isVisible()).toBe(false);
+      await page.locator('.sm-routes [data-platform=bilibili]').click();
       await bili.getByText('@主人 值得分享的内容').waitFor();
-      expect(await douyin.isVisible()).toBe(true);
       expect(await side.evaluate(n => n.scrollWidth <= n.clientWidth)).toBe(true);
     } finally { await page.close(); }
   });
@@ -244,28 +253,36 @@ describe.skipIf(!findBrowserExecutable())('timeline in a real browser', () => {
       }
       expect(await page.getByRole('tab').count()).toBe(3);
       if (!await experiments.evaluate(node => (node as HTMLDetailsElement).open)) await entry.click();
+      const toggle = experiments.getByRole('checkbox', { name: '去腥处理', exact: true });
+      expect(await toggle.isVisible()).toBe(true);
+      expect(await toggle.isChecked()).toBe(false);
+      await toggle.check();
+      expect(await page.evaluate(() => (window as any).savedSettings)).toEqual({ 'worlds.socialmedia.deFishEnabled': true });
+      expect(await experiments.getByRole('checkbox', { name: '人格化练习' }).count()).toBe(0);
+      await experiments.getByText('表达素材与历史练习', { exact: true }).click();
       await experiments.getByText('表达素材 · 0', { exact: true }).waitFor();
-      for (const label of ['人格化练习']) {
-        const toggle = experiments.getByRole('checkbox', { name: label, exact: true });
-        expect(await toggle.isVisible()).toBe(true);
-        expect(await toggle.isChecked()).toBe(false);
-      }
-      expect(await experiments.getByText('开启「开始训练」后消耗较高，建议按需开启。').isVisible()).toBe(true);
-      expect(await experiments.getByText(/账号风险提示/).isVisible()).toBe(true);
-      expect(await experiments.locator('label').filter({ hasText: '人格化练习' }).getByText('易风控').isVisible()).toBe(true);
-      expect(await experiments.locator('textarea').count()).toBe(0);
+      expect(await experiments.locator('textarea:visible').count()).toBe(0);
+      await experiments.getByText('试一句', { exact: true }).click();
+      const trial = experiments.getByLabel('想试的回复');
+      await trial.fill('无限能源这格我认——水一直往外冒');
+      const reminder = experiments.getByRole('status', { name: '试句提醒' });
+      await reminder.filter({ hasText: /表态/ }).waitFor();
+      await trial.fill('我接住了');
+      await reminder.filter({ hasText: /接话/ }).waitFor();
+      await experiments.getByLabel('对方原话（可选）').fill('球掉下来了吗？');
+      await experiments.getByText('这句没有触发提醒。').waitFor();
       expect(await entry.evaluate(element => getComputedStyle(element).color)).toBe('rgb(244, 173, 114)');
       expect(await page.getByText('刷会儿小电视', { exact: true }).count()).toBe(0);
     } finally {
       await page.close();
     }
   });
-  it('separates practice instructions from dialogue and pages older records', async () => {
+  it('keeps old dialogue read-only and pages older records', async () => {
     const page = await fixture(960, true);
     try {
       await page.evaluate(() => {
         const w = window as any;
-        w.testState.config.experiments.practice = true;
+
         w.testState.practiceRows = Array.from({ length: 4 }, (_, i) => ({
           id: 'practice-' + i, original: '练习话题 ' + (i + 1), at: '2026-10-01T12:00:00Z',
           status: 'review', feedback: ['把感想说具体。'],
@@ -273,7 +290,7 @@ describe.skipIf(!findBrowserExecutable())('timeline in a real browser', () => {
       });
       const section = page.locator('.sm-experiments');
       await section.getByText('实验功能', { exact: true }).click();
-      await section.getByText(/持续训练 · 高消耗.*Gemini 的回复另占网页额度/).waitFor();
+      await section.getByText('表达素材与历史练习', { exact: true }).click();
       expect(await section.getByRole('button', { name: '现在邀请小K' }).count()).toBe(0);
       await section.getByText('最近练习 · 4', { exact: true }).click();
       const history = section.locator('.sm-practice-history');
@@ -282,6 +299,7 @@ describe.skipIf(!findBrowserExecutable())('timeline in a real browser', () => {
       expect(await history.getByText('把感想说具体。').first().isVisible()).toBe(false);
       await history.getByText('练习话题 1', { exact: true }).first().click();
       await history.getByRole('heading', { name: 'Gemini · 回复 1' }).waitFor();
+      expect(await history.getByRole('button', { name: '移除练习记录' }).count()).toBe(0);
       expect(await history.getByRole('heading', { name: '小K · 发问' }).isVisible()).toBe(true);
       await history.getByRole('button', { name: '下一页' }).click();
       await history.getByText('第 2 / 2 页', { exact: true }).waitFor();
@@ -832,6 +850,7 @@ describe.skipIf(!findBrowserExecutable())('timeline in a real browser', () => {
     try {
       await page.evaluate(async () => {
         const w = window as any;
+        w.testState.platforms = [{ id: 'douyin', enabled: true, posting: true }];
         w.testState.groupChat = {
           enabled: true,
           allowSend: true,
@@ -858,6 +877,7 @@ describe.skipIf(!findBrowserExecutable())('timeline in a real browser', () => {
         };
         for (const f of w.refreshers) await f();
       });
+      await page.getByLabel('筛选平台').selectOption('douyin');
       const card = page.locator('.sm-group-card');
       await card.waitFor({ state: 'attached' });
       await card.locator('summary').first().click();

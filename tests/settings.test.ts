@@ -1,5 +1,34 @@
 import { expect, it } from 'vitest';
 import { settingsPatch } from '../src/settings.ts';
+import { SOCIALMEDIA_DEFAULTS, ROAMING_PRESETS } from '../src/config.ts';
+it('keeps public wording guidance opt-in and separate from retired online practice', () => {
+  const key = 'worlds.socialmedia.deFishEnabled';
+  expect(SOCIALMEDIA_DEFAULTS.deFishEnabled).toBe(false);
+  for (const enabled of [true, false])
+    expect(settingsPatch({ [key]: enabled })).toEqual({ deFishEnabled: enabled });
+  expect(() => settingsPatch({ [key]: 'true' })).toThrow();
+  for (const flag of ['practice', 'training'])
+    expect(() => settingsPatch({ ['worlds.socialmedia.experiments.' + flag]: true })).toThrow();
+});
+it('validates private wording lists and supports clearing them without changing unrelated settings', () => {
+  const custom = 'worlds.socialmedia.deFishCustom';
+  const disabled = 'worlds.socialmedia.deFishDisabled';
+  const row = { phrase: '我接住了', advice: '直接接话' };
+  expect(settingsPatch({
+    [custom]: [{ ...row, phrase: ' 我接住了 ', advice: ' 直接接话 ' }],
+    [disabled]: ['ack', 'repeat'],
+    'worlds.socialmedia.deFishEnabled': true,
+  })).toEqual({ deFishCustom: [row], deFishDisabled: ['ack', 'repeat'], deFishEnabled: true });
+  expect(settingsPatch({ [custom]: [], [disabled]: [] })).toEqual({ deFishCustom: [], deFishDisabled: [] });
+  expect(settingsPatch({ 'worlds.socialmedia.experiments.practice': false })).toEqual({ experiments: { practice: false } });
+  for (const invalid of [null, {}, [null], [row, row], Array(31).fill(row), [{ ...row, phrase: ' ' }],
+    [{ ...row, advice: 'a\nb' }], [{ ...row, advice: 'a\u0000b' }], [{ ...row, phrase: 'a\u202eb' }],
+    [{ ...row, advice: '字'.repeat(37) }], [{ ...row, phrase: '字'.repeat(25) }]])
+    expect(() => settingsPatch({ [custom]: invalid })).toThrow();
+  for (const invalid of ['ack', ['unknown'], ['ack', 'ack'], [1]])
+    expect(() => settingsPatch({ [disabled]: invalid })).toThrow();
+  expect(settingsPatch({ [custom]: [{ ...row, advice: '正常 内空格' }] }).deFishCustom?.[0].advice).toBe('正常 内空格');
+});
 it('accepts only explicit integer owner notification quotas', () => {
   const key = 'worlds.socialmedia.focus.outsideReplyLimit';
   for (const n of [-1, 0, 1, 100]) expect(settingsPatch({ [key]: n }).focus?.outsideReplyLimit).toBe(n);
@@ -53,8 +82,7 @@ it('accepts compatible background only as a separate explicit local option', () 
   });
 });
 
-it('starts new installations at active intensity while retaining explicit sending and monitoring opt-ins', async () => {
-  const { SOCIALMEDIA_DEFAULTS, ROAMING_PRESETS } = await import('../src/config.ts');
+it('starts new installations at active intensity while retaining explicit sending and monitoring opt-ins', () => {
   expect(SOCIALMEDIA_DEFAULTS.roaming).toEqual({ enabled: false, ...ROAMING_PRESETS.active });
   const chat = SOCIALMEDIA_DEFAULTS.platforms.douyin.chat!;
   expect(chat).toMatchObject({

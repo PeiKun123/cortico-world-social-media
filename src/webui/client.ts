@@ -13,6 +13,7 @@ import {
 } from '../interactions.ts';
 import {
   DEFAULT_ACTIVE_HOURS,
+  douyinOwnerChatInterval,
   ROAMING_PLATFORMS,
   ROAMING_PRESETS,
   roamingConfig,
@@ -26,6 +27,13 @@ import type { WebUiPanelContext } from 'cortico/web/shared/client-panel.ts';
 import type { InboxItem, SendRecord, PublicVideo, PublicComment } from '../platform.ts';
 import './style.css';
 interface Snapshot {
+  douyinIntake?: { mentions: string; shares: string; ownerChat?: string };
+  douyinOwnerChat?: {
+    checking: boolean; intervalSec: number; checkedAt?: number; retryAt?: number;
+    lastIncoming?: { at: number; seenAt: number; kind: 'text' | 'video' | 'emoji' };
+    lastReply?: { at: number; id?: string; status: 'sent' | 'unknown'; nativeEmoji?: string };
+    emojiChoices?: string[];
+  };
   biliMentions?: {
     usedToday: number | null;
     limit: number;
@@ -364,7 +372,7 @@ export function mount(ctx: WebUiPanelContext, settingsMode = false) {
           '可用',
           '官网可访问的视频、图文与评论；精确楼中楼回复、推荐流闲逛、特别关注；本地指定群的监听与发言。',
         ],
-        ['边界', '完整字幕、全站回复及@通知未接入。群聊须单独启用并核对目标；不是监听所有群。'],
+        ['边界', '完整字幕和全站回复通知未接入。评论 @ 与主人私信的视频分享可在抖音设置中单独试用。群聊仅监听指定群。'],
       ],
     ],
     ...(['xiaohongshu', 'tieba'] as const).map(id => [
@@ -1020,6 +1028,11 @@ export function mount(ctx: WebUiPanelContext, settingsMode = false) {
   const advanced = fold('连接选项', 'sm-subsection sm-platform-advanced');
   const douyinLimits = fold('发言额度', 'sm-subsection sm-platform-limits');
   const douyinAdvanced = fold('连接选项', 'sm-subsection sm-platform-advanced');
+  const douyinIntakeStatus = el('p', '', 'sm-setting-note');
+  douyinAdvanced.append(douyinIntakeStatus);
+  const ownerChatSettings = fold('主人私信监听', 'sm-subsection sm-owner-chat-settings');
+  const ownerChatSettingStatus = el('p', '', 'sm-muted');
+  ownerChatSettings.append(ownerChatSettingStatus);
   const groupSection = fold('群聊监听', 'sm-subsection sm-group-settings');
   const groupAdvanced = fold('高级设置 · 群聊频率', 'sm-subsection sm-group-advanced');
   groupSection.append(groupAdvanced);
@@ -1299,6 +1312,7 @@ export function mount(ctx: WebUiPanelContext, settingsMode = false) {
     off: '关闭', light: '低 · 偶尔参考', medium: '中 · 日常参考', strong: '高 · 优先参考',
   };
   const excluded = new Set([
+    'worlds.socialmedia.deFishEnabled', 'worlds.socialmedia.deFishDisabled', 'worlds.socialmedia.deFishCustom',
     'worlds.socialmedia.platforms.douyin.enabled',
     'worlds.socialmedia.platforms.douyin.posting.enabled',
     'worlds.socialmedia.platforms.bilibili.enabled',
@@ -1350,6 +1364,8 @@ export function mount(ctx: WebUiPanelContext, settingsMode = false) {
                   ? isFocusPrimary(path)
                     ? douyinFocusSection
                     : douyinFocusTiming
+                  : /^worlds\.socialmedia\.douyinIntake\.ownerChat(Mode)?$/.test(path) ? ownerChatSettings
+                  : path.startsWith('worlds.socialmedia.douyinIntake.') ? douyinAdvanced
                   : path.startsWith('worlds.socialmedia.platforms.douyin.') ||
                           path.startsWith('worlds.socialmedia.douyinBrowser.')
                         ? path.startsWith('worlds.socialmedia.douyinBrowser.')
@@ -1371,6 +1387,7 @@ export function mount(ctx: WebUiPanelContext, settingsMode = false) {
         const o = el(
           'option',
           platformSetting ? platformOptionLabels[v] ?? v :
+          v === 'fast' ? '快速 · 约 12 秒' : v === 'light' ? '节能 · 约 30 秒' :
           v === 'quiet'
             ? '安静'
             : v === 'balanced'
@@ -1606,6 +1623,7 @@ export function mount(ctx: WebUiPanelContext, settingsMode = false) {
   douyinSection.append(
     roamCards.get('douyin')!,
     douyinFocusSection,
+    ownerChatSettings,
     groupSection,
     douyinLimits, douyinNotifications,
     dyControls.checks, douyinAdvanced, visualCards.get('douyin')!,
@@ -1881,6 +1899,7 @@ export function mount(ctx: WebUiPanelContext, settingsMode = false) {
       const line = [
         p.account?.name,
         p.posting ? '允许发言' : '仅阅读',
+        id === 'douyin' && state.config?.douyinIntake?.ownerChat ? '主人私信已开启' : '',
         p.lastPollAt ? '最近轮询 ' + prettyTime(p.lastPollAt) : '',
       ]
         .filter(Boolean)
@@ -2261,8 +2280,48 @@ export function mount(ctx: WebUiPanelContext, settingsMode = false) {
     }
   }
 
-  // Keep the original details nodes mounted across filtering and polling.
-  const railEmpty = el('p', '暂无关注或动态记录。', 'sm-muted');
+  const ownerChatCard = fold('主人私信', 'sm-focus-card sm-owner-chat-card');
+  ownerChatCard.dataset.platform = 'douyin';
+  const ownerChatTitle = ownerChatCard.querySelector('summary')!;
+  const ownerChatBadge = el('span', '', 'sm-owner-chat-badge');
+  ownerChatTitle.append(ownerChatBadge);
+  const ownerChatBody = el('div', undefined, 'sm-focus-body sm-owner-chat-body');
+  const ownerChatHeadline = el('p', '', 'sm-owner-chat-status');
+  const ownerChatTimes = el('dl', undefined, 'sm-owner-chat-times');
+  const ownerChatMeta = [
+    ['最近检查', el('dd')], ['最近收到', el('dd')], ['最近回复', el('dd')],
+  ] as const;
+  for (const [label, value] of ownerChatMeta) ownerChatTimes.append(el('dt', label), value);
+  const ownerChatReceipt = el('p', '', 'sm-muted sm-owner-chat-receipt');
+  ownerChatBody.append(ownerChatHeadline, ownerChatTimes, ownerChatReceipt);
+  ownerChatCard.append(ownerChatBody);
+  const railEmpty = el('p', '点上方的平台卡片，查看对应的关注、动态或对话。', 'sm-muted sm-activity-empty');
+  function renderOwnerChat(state: Snapshot) {
+    const cfg = state.config?.douyinIntake;
+    const live = state.douyinOwnerChat;
+    const interval = live?.intervalSec ?? douyinOwnerChatInterval(cfg);
+    const enabled = Boolean(cfg?.ownerChat && state.platforms.some(p => p.id === 'douyin' && p.enabled));
+    const label = !enabled ? '未开启' : state.activeHours?.open === false ? '休息时段' : cfg?.ownerChatMode === 'fast' ? '快速监听' : '节能检查';
+    ownerChatBadge.textContent = label;
+    ownerChatBadge.dataset.active = String(enabled && state.activeHours?.open !== false);
+    const status = !enabled ? '在配置 → 抖音 → 账号与连接 → 主人私信监听中开启。'
+      : state.activeHours?.open === false ? '活跃时段恢复后继续检查。'
+      : live?.checking ? '正在检查已绑定的主人会话…'
+      : state.douyinIntake?.ownerChat || '等待首次检查。';
+    ownerChatHeadline.textContent = status;
+    ownerChatSettingStatus.textContent = enabled
+      ? `${label} · 约 ${interval} 秒一轮 · ${status}` + (live?.emojiChoices?.length ? ` · 网页可用 ${live.emojiChoices.length} 枚原生表情` : '')
+      : '只处理特别关注中已绑定的主人私聊。';
+    ownerChatMeta[0][1].textContent = live?.checkedAt ? prettyTime(live.checkedAt) : '—';
+    ownerChatMeta[1][1].textContent = live?.lastIncoming ? prettyTime(live.lastIncoming.at) : '—';
+    ownerChatMeta[2][1].textContent = live?.lastReply ? prettyTime(live.lastReply.at) + (live.lastReply.status === 'sent' ? ' · 已有回执' : ' · 待核实') +
+      (live.lastReply.nativeEmoji ? ' · [' + live.lastReply.nativeEmoji + ']' : '') : '—';
+    ownerChatTimes.hidden = !enabled;
+    ownerChatReceipt.hidden = !enabled || !live?.lastReply?.id;
+    ownerChatReceipt.textContent = live?.lastReply?.id ? '抖音消息编号 ' + live.lastReply.id : '';
+  }
+
+  // Keep details mounted across filtering and polling.
   const activityGroupsByPlatform = Object.entries(names).map(([id, name]) => {
     const section = el('section', undefined, 'sm-activity-group');
     section.dataset.platform = id;
@@ -2274,7 +2333,9 @@ export function mount(ctx: WebUiPanelContext, settingsMode = false) {
       });
     }, ctx.signal, '特别关注', id);
     const empty = el('p', '', 'sm-muted');
-    section.append(el('h4', name), focus.element);
+    section.append(el('h4', name));
+    if (id === 'douyin') section.append(ownerChatCard);
+    section.append(focus.element);
     if (id === 'bilibili') section.append(mentionCard, dynamicRecords, dynamicPosts);
     if (id === 'douyin') section.append(groupRecords);
     section.append(empty);
@@ -2287,7 +2348,7 @@ export function mount(ctx: WebUiPanelContext, settingsMode = false) {
       const hasRecords = !!section.querySelector(':scope > details:not([hidden])');
       empty.hidden = hasRecords;
       empty.textContent = enabled ? '暂无关注记录。' : '平台未启用，暂无关注记录。';
-      section.hidden = routeSelect.value ? routeSelect.value !== id : !enabled && !hasRecords;
+      section.hidden = routeSelect.value !== id;
       if (!section.hidden) visible = true;
     }
     railEmpty.hidden = visible;
@@ -2875,6 +2936,7 @@ export function mount(ctx: WebUiPanelContext, settingsMode = false) {
       dynamicPostBody.append(item);
     }
     renderGroups(state);
+    renderOwnerChat(state);
     const p = state.platforms.find((p) => p.id === 'bilibili');
     const dy = state.platforms.find((p) => p.id === 'douyin');
     for (const [id, tab] of platformButtons) {
@@ -2888,6 +2950,12 @@ export function mount(ctx: WebUiPanelContext, settingsMode = false) {
     }
     refreshSaveHints();
     dyControls.render(state);
+    const incoming = state.config?.douyinIntake;
+    douyinIntakeStatus.textContent = [
+      incoming?.mentions ? '评论 @ · ' + (state.douyinIntake?.mentions || '等待检查') : '',
+      incoming?.shares && !incoming.ownerChat ? '私信分享 · ' + (state.douyinIntake?.shares || '等待检查') : '',
+    ].filter(Boolean).join('　');
+    experiments?.renderVoice(state.config);
     experiments?.renderPublic(
       state.publicPlatforms,
       state.platforms.find(platform => platform.id === 'xiaohongshu')?.publishing?.ownerCommentsToday,

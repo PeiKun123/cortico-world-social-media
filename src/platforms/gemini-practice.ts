@@ -1,3 +1,4 @@
+import { browserCacheArgs, RESOURCE_DEFAULTS } from '../resources.ts';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
@@ -95,14 +96,14 @@ export class GeminiPractice implements PracticeTeacher {
     const window = this.loginWindow;
     return Boolean(window && window.exitCode === null && window.signalCode === null);
   }
-  constructor(private profile: string) {}
+  constructor(private profile: string, private readonly cacheMB: () => number = () => RESOURCE_DEFAULTS.browserCacheMB) {}
   private async launch() {
     if (this.loginOpen) throw Error('请关闭专用 Edge 登录窗口，再绑定或开始练习。');
     if (this.context) return this.context;
     if (!this.launching) this.launching = (async () => {
       const context = await chromium.launchPersistentContext(this.profile, {
         channel: 'msedge', headless: true, chromiumSandbox: true, timeout: 18000,
-        args: ['--disable-notifications'],
+        args: ['--disable-notifications', ...browserCacheArgs(this.cacheMB())],
       }).catch(error => {
         if (error instanceof Error && /distribution .*not found|executable doesn't exist/i.test(error.message))
           throw Error('未找到 Microsoft Edge，请安装 Edge 后重试。');
@@ -129,7 +130,7 @@ export class GeminiPractice implements PracticeTeacher {
     if (!executable) throw Error('未找到 Microsoft Edge，请安装 Edge 后重试。');
     // Google sign-in is performed by the user in a regular browser window.
     const url = conversation ? conversationUrl(conversation) : startUrl;
-    const window = spawn(executable, [`--user-data-dir=${this.profile}`, '--new-window', url], {
+    const window = spawn(executable, [`--user-data-dir=${this.profile}`, ...browserCacheArgs(this.cacheMB()), '--new-window', url], {
       detached: true,
       stdio: 'ignore',
     });

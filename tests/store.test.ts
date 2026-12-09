@@ -32,6 +32,15 @@ describe('durable social state', () => {
     const b = new SocialStore(d);
     expect(b.inbox()).toEqual([item]);
   });
+  it('keeps attempted owner DM replies reserved across restart even before a receipt', () => {
+    const d = dir();
+    const key = 'direct-conversation:incoming-message';
+    new SocialStore(d).reserveDouyinOwnerReply(key);
+    const restored = new SocialStore(d);
+    expect(() => restored.reserveDouyinOwnerReply(key)).toThrow(/不重复发送/);
+    restored.douyinOwnerReplyReceipt(key, '1234');
+    expect(() => new SocialStore(d).reserveDouyinOwnerReply(key)).toThrow(/不重复发送/);
+  });
   it('never automatically retries an interrupted external send', () => {
     const d = dir();
     const a = new SocialStore(d);
