@@ -773,8 +773,8 @@ describe.skipIf(!findBrowserExecutable())('timeline in a real browser', () => {
       await page.close();
     }
   });
-  it('shows manual verification beside a logged-in account without overflow or an automatic retry', async () => {
-    const page = await fixture(420, true);
+  it.each([390, 1190])('shows manual verification without overflow or an automatic retry at %i px', async width => {
+    const page = await fixture(width, true);
     try {
       await page.evaluate(() => {
         const w = window as any;
@@ -797,6 +797,8 @@ describe.skipIf(!findBrowserExecutable())('timeline in a real browser', () => {
       await page.getByRole('tab', { name: '抖音', exact: true }).click();
       const panel = page.locator('.sm-platform-card[data-platform=douyin]');
       expect(await panel.locator('.sm-verification').innerText()).toContain('已登录');
+      expect(await page.locator('[role=tab][data-platform=douyin] small').innerText()).toBe('需人工验证');
+      expect(await page.locator('#host').evaluate(root => root.scrollWidth <= root.clientWidth)).toBe(true);
       await panel.getByRole('button', { name: '处理人工验证', exact: true }).click();
       expect(await page.evaluate(() => (window as any).calls)).toContain('douyinLogin');
       await panel.getByRole('button', { name: '完成登录并检查后台', exact: true }).click();

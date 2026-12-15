@@ -1058,6 +1058,39 @@ describe.skipIf(!findBrowserExecutable())('Douyin real-browser offline boundarie
     }
   });
 
+  it('brings an existing manual window back without reloading its current page', async () => {
+    const f = await fixture();
+    try {
+      await f.adapter.openLogin();
+      const page = f.current()!.pages()[0];
+      const bringToFront = vi.spyOn(page, 'bringToFront');
+      const count = f.navigations.length;
+      await f.adapter.openLogin();
+      expect(bringToFront).toHaveBeenCalledTimes(1);
+      expect(f.navigations).toHaveLength(count);
+    } finally {
+      await f.cleanup();
+    }
+  });
+
+  it('keeps a manual window after navigation fails and retries in the same window', async () => {
+    const options = { navigationFailure: true };
+    const f = await fixture(options);
+    try {
+      await expect(f.adapter.openLogin()).resolves.toMatchObject({ detail: expect.stringContaining('窗口已打开') });
+      const context = f.current();
+      expect(context).toBeDefined();
+      expect(f.adapter.status()).toMatchObject({ loginOpen: true, loginNavigationFailed: true });
+      options.navigationFailure = false;
+      await f.adapter.openLogin();
+      expect(f.current()).toBe(context);
+      expect(f.adapter.status().loginNavigationFailed).toBe(false);
+      expect(f.current()!.pages()[0].url()).toBe('https://www.douyin.com/jingxuan');
+    } finally {
+      await f.cleanup();
+    }
+  });
+
   it('remembers the blocked work, pauses unattended retries and opens that work for manual verification', async () => {
     const options = { verification: true, releaseAfterTask: true };
     const f = await fixture(options);

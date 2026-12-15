@@ -78,6 +78,7 @@ interface Snapshot {
   douyin?: {
     running: boolean;
     loginOpen: boolean;
+    loginNavigationFailed?: boolean;
     detail: string;
     lastFailure?: DouyinFailure;
     windowHiding?: { enabled: boolean; state: string; active: boolean; detail?: string };
@@ -672,7 +673,10 @@ export function mount(ctx: WebUiPanelContext, settingsMode = false) {
     status.setAttribute('aria-live', 'polite');
     const hidingNote = el('p', '', 'sm-muted');
     hidingNote.hidden = true;
-    const verificationNote = el('p', '', 'sm-summary sm-verification');
+    const connection = el('div', undefined, 'sm-login-desk');
+    const verificationNote = el('div', undefined, 'sm-verification');
+    const reason = el('strong');
+    verificationNote.append(reason, el('p', '在专用 Edge 手动验证，已登录无需再扫码。若官网没有提示，直接点「完成登录并检查后台」。'));
     verificationNote.hidden = true;
     verificationNote.setAttribute('role', 'status');
     const failureBox = fold('最近一次失败', 'sm-subsection sm-browser-failure');
@@ -707,14 +711,18 @@ export function mount(ctx: WebUiPanelContext, settingsMode = false) {
     input.placeholder = '粘贴' + title + '完整作品链接或作品编号';
     input.setAttribute('aria-label', title + '读取测试的视频');
     const buttons = el('div', undefined, 'sm-toolbar');
+    const actionButtons: HTMLButtonElement[] = [];
     let hasFeedback = false;
-    const action = (label: string, method: string, read = false) =>
-      button(
+    let opening = false;
+    let lastLoginOpen = false;
+    const action = (label: string, method: string, read = false) => {
+      const control = button(
         label,
         async () => {
           hasFeedback = true;
+          status.dataset.state = 'notice';
           if (method !== id + 'Close' && !enabled.checked) {
-            status.textContent = '请先开启上方“启用' + title + '”，开关会立即保存。';
+            status.textContent = '请先勾选“启用' + title + '”，开关会立即保存。';
             return;
           }
           if (read && !input.value.trim()) {
@@ -722,10 +730,16 @@ export function mount(ctx: WebUiPanelContext, settingsMode = false) {
             input.focus();
             return;
           }
-          status.textContent = read ? '正在读取指定作品和评论…' : label + '…';
+          opening = method === 'douyinLogin';
+          for (const other of actionButtons) other.disabled = true;
+          status.dataset.state = 'busy';
+          status.textContent = opening
+            ? '正在打开或切回专用 Edge… 如有抖音任务在运行，需等它结束。'
+            : method === 'douyinFinishLogin' ? '正在核对登录账号和后台读取能力…'
+            : read ? '正在读取指定作品和评论…' : label + '…';
           try {
             const accountId = evidenceSnapshot?.platforms.find((p) => p.id === id)?.account?.id;
-            const r = await ctx.invoke<{ detail: string; commentCount?: number }>(
+            const r = await ctx.invoke<{ detail: string; commentCount?: number; backgroundReady?: boolean; navigationFailed?: boolean }>(
               method,
               read ? [input.value.trim()] : [],
             );
@@ -737,20 +751,29 @@ export function mount(ctx: WebUiPanelContext, settingsMode = false) {
               });
               ctx.memo?.set('read-checks', Object.fromEntries(readProofs));
             }
+            opening = false;
+            status.dataset.state = r.backgroundReady === false || r.navigationFailed ? 'notice' : 'done';
             status.textContent = r.detail;
             await refresh();
           } catch (e) {
+            status.dataset.state = 'notice';
             status.textContent = e instanceof Error ? e.message : '操作未完成';
             throw e;
+          } finally {
+            opening = false;
+            for (const other of actionButtons) other.disabled = false;
           }
         },
         buttons,
       );
+      actionButtons.push(control);
+      return control;
+    };
     const loginButton = action(
       id === 'douyin' ? '打开登录／验证窗口' : '打开' + title + '登录窗口',
       id + 'Login',
     );
-    action(id === 'douyin' ? '完成登录并检查后台' : '完成' + title + '登录', id + 'FinishLogin');
+    const finishButton = action('完成登录并检查后台', id + 'FinishLogin');
     action('关闭' + title + '登录窗口', id + 'Close');
     const readButton = action('测试' + title + '读取', id + 'Check', true);
     const checks = fold('读取与连接检查', 'sm-subsection sm-connection-check');
@@ -768,17 +791,12 @@ export function mount(ctx: WebUiPanelContext, settingsMode = false) {
     }
     const switches = el('div', undefined, 'sm-controls');
     switches.append(enabled.parentElement!, posting.parentElement!);
-    section.append(
-      status,
-      switches,
-      verificationNote,
-      hidingNote,
-      buttons,
-      failureBox,
-    );
+    connection.append(verificationNote, buttons, status, hidingNote);
+    section.append(switches, connection, failureBox);
     return {
       section,
       checks,
+      loginButton,
       status,
       input,
       enabled,
@@ -798,14 +816,22 @@ export function mount(ctx: WebUiPanelContext, settingsMode = false) {
         const verification = id === 'douyin' ? state.douyin?.verification : undefined;
         verificationNote.hidden = !verification;
         if (id === 'douyin') {
-          loginButton.textContent = verification ? '处理人工验证' : '打开登录／验证窗口';
-          if (verification)
-            verificationNote.textContent =
-              '已登录也可能被要求人工验证。检测到“' +
-              verification.pageTitle +
-              '”。' +
-              (verification.paused ? '同类自动访问已暂停。' : '已允许检查，原受阻页面仍待核对。') +
-              '点击“处理人工验证”打开上次受阻页面；已登录无需重复扫码。若可见窗口没有验证，点击“完成登录并检查后台”核对实际结果。推荐流通过不代表原作品和评论已恢复。';
+          const open = !!state.douyin?.loginOpen;
+          if (lastLoginOpen && !open && !actionButtons.some(b => b.disabled)) {
+            hasFeedback = false;
+            delete status.dataset.state;
+          }
+          lastLoginOpen = open;
+          const retry = open && state.douyin?.loginNavigationFailed;
+          loginButton.textContent = retry ? '重试加载抖音官网' : open ? '切回专用 Edge' : verification ? '处理人工验证' : '打开登录／验证窗口';
+          loginButton.classList.toggle('sm-next-step', !open || !!retry);
+          finishButton.classList.toggle('sm-next-step', open && !retry);
+          if (opening && open) status.textContent = '专用 Edge 已打开，正在等待官网加载…';
+          if (verification) {
+            const text = (verification.paused ? '需人工验证 · 已暂停' : '原页面待核对') +
+              (verification.pageTitle ? '「' + verification.pageTitle + '」' : '');
+            if (reason.textContent !== text) reason.textContent = text;
+          }
         }
         const failure = id === 'douyin' ? state.douyin?.lastFailure : undefined;
         failureBox.hidden = !failure;
@@ -828,9 +854,9 @@ export function mount(ctx: WebUiPanelContext, settingsMode = false) {
         posting.checked = p?.posting ?? state.config?.platforms[id]?.posting.enabled ?? false;
         if (!hasFeedback)
           status.textContent = !enabled.checked
-            ? '未启用 · 开启上方开关后即可登录和读取'
+            ? '勾选「启用抖音」后即可登录和读取'
             : p?.account
-              ? '已登录 ' + p.account.name + ' · 浏览器按需启动，空闲后自动关闭'
+              ? '已登录 ' + p.account.name + (state.douyin?.loginOpen ? ' · 专用窗口已打开' : ' · 浏览器按需启动')
               : '已启用 · 尚未确认登录；可打开登录窗口或检查读取';
       },
     };
@@ -838,7 +864,7 @@ export function mount(ctx: WebUiPanelContext, settingsMode = false) {
   const dyControls = browserPlatform(
     'douyin',
     '抖音',
-    '视频、官网可访问的图文与评论；支持本地指定群监听和发言。全站通知与完整字幕未接入。',
+    '支持视频、图文和评论。主人私信、群聊和评论 @ 可单独设置。',
   );
   const douyinSection = dyControls.section;
   const settings = el('div', undefined, 'sm-settings');
@@ -1613,12 +1639,11 @@ export function mount(ctx: WebUiPanelContext, settingsMode = false) {
   const douyinNotifications = fold('通知与 @');
   douyinNotifications.append(
     el('p', '当前可以扫描特别关注作品下的评论，并回复已核对的原楼层。', 'sm-muted'),
-    el('p', '全站收到的 @、别人回复 Bot，以及在评论中主动插入 @ 标记仍待接入。', 'sm-muted'),
+    el('p', '可在「连接选项」开启评论 @ 接收。核对原作品和评论后再决定是否回复。暂不支持全站回复通知和主动插入 @。', 'sm-muted'),
   );
   button('打开抖音专用窗口', async () => {
-    const result = await ctx.invoke<{ detail: string }>('douyinLogin');
-    feedback.textContent = result.detail + ' 可在官网顶部手动查看「通知」。';
-    feedback.hidden = false;
+    dyControls.loginButton.scrollIntoView?.({ block: 'center' });
+    dyControls.loginButton.click();
   }, douyinNotifications);
   douyinSection.append(
     roamCards.get('douyin')!,
@@ -1895,6 +1920,7 @@ export function mount(ctx: WebUiPanelContext, settingsMode = false) {
         );
       const status = trouble || (p.account ? '账号已连接' : '账号待核对');
       card.dataset.warn = String(!!trouble);
+      card.dataset.connected = String(!trouble && !!p.account);
       card.title = '筛选' + names[id] + '记录，再点一次取消';
       const line = [
         p.account?.name,
@@ -2466,6 +2492,7 @@ export function mount(ctx: WebUiPanelContext, settingsMode = false) {
         }
     for (const [key, n] of countsByFilter) {
       n.textContent = String(totals.get(key) ?? 0);
+      n.classList.toggle('sm-zero', n.textContent === '0');
       filterButtons.get(key)?.setAttribute('aria-description', n.textContent + ' 条，点击筛选');
     }
     const notes: Partial<Record<InteractionFilter, string>> = {
@@ -2881,7 +2908,10 @@ export function mount(ctx: WebUiPanelContext, settingsMode = false) {
     }
   }
   async function perform(action: () => Promise<void>, b?: HTMLButtonElement) {
-    if (b) b.disabled = true;
+    if (b) {
+      b.disabled = true;
+      b.setAttribute('aria-busy', 'true');
+    }
     alert.hidden = true;
     try {
       await action();
@@ -2891,7 +2921,10 @@ export function mount(ctx: WebUiPanelContext, settingsMode = false) {
         alert.hidden = false;
       }
     } finally {
-      if (b) b.disabled = false;
+      if (b) {
+        b.disabled = false;
+        b.removeAttribute('aria-busy');
+      }
     }
   }
   function render(state: Snapshot) {
@@ -2943,9 +2976,12 @@ export function mount(ctx: WebUiPanelContext, settingsMode = false) {
       const platform = state.platforms.find((entry) => entry.id === id);
       const publicState = isPublicPostPlatform(id) ? state.publicPlatforms?.[id] : undefined;
       const badge = tab.querySelector('small')!;
-      const status = !platform?.enabled ? '未启用' : platform.error || publicState?.paused ? '连接待检查'
+      const status = !platform?.enabled ? '未启用'
+        : id === 'douyin' && state.douyin?.verification?.paused ? '需人工验证'
+        : platform.error || publicState?.paused ? '连接待检查'
         : platform.account && (publicState?.bound ?? true) ? '已连接' : '已启用 · 登录待核对';
       badge.textContent = status;
+      badge.dataset.attention = String(status === '需人工验证' || status === '连接待检查');
       badge.dataset.connected = String(Boolean(platform?.enabled && status === '已连接'));
     }
     refreshSaveHints();

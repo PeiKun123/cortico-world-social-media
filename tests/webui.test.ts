@@ -600,7 +600,9 @@ it('shows separate Douyin controls and preserves feedback after a read-only chec
   await new Promise((r) => setTimeout(r, 0));
   expect(calls).toContain('douyinCheck');
   expect(root.textContent).toContain('5条评论');
-  expect(root.textContent).toContain('全站通知与完整字幕未接入');
+  expect(root.textContent).toContain('完整字幕和全站回复通知未接入');
+  expect(root.textContent).toContain('可在「连接选项」开启评论 @ 接收');
+  expect(root.textContent).not.toContain('全站收到的 @、别人回复 Bot');
   controller.abort();
   root.remove();
 });
@@ -1578,6 +1580,7 @@ it('puts a direct verification action beside a logged-in Douyin account and chec
     interval: () => ({ dispose() {} }),
     invoke: async (method: string) => {
       calls.push(method);
+      if (method === 'douyinLogin') state.douyin.loginOpen = true;
       return method === 'status'
         ? structuredClone(state)
         : { detail: '后台尚未恢复', backgroundReady: false };
@@ -1592,13 +1595,21 @@ it('puts a direct verification action beside a logged-in Douyin account and chec
     const open = [...panel.querySelectorAll('button')].find(
       (b) => b.textContent === '处理人工验证',
     )!;
-    expect(open).toBeDefined();
+    expect(root.querySelector('[role=tab][data-platform=douyin] small')?.textContent).toBe('需人工验证');
+    const finish = [...panel.querySelectorAll('button')].find(b => b.textContent === '完成登录并检查后台')!;
+    open.click();
+    expect(open.getAttribute('aria-busy')).toBe('true');
+    expect(panel.querySelector('.sm-login-desk .sm-summary')?.textContent).toContain('专用 Edge');
+    expect(finish.disabled).toBe(true);
+    finish.click();
     open.click();
     await new Promise((r) => setTimeout(r, 0));
-    expect(calls).toContain('douyinLogin');
-    [...panel.querySelectorAll('button')]
-      .find((b) => b.textContent === '完成登录并检查后台')!
-      .click();
+    expect(calls.filter(method => method === 'douyinLogin')).toHaveLength(1);
+    expect(calls).not.toContain('douyinFinishLogin');
+    expect(open.textContent).toBe('切回专用 Edge');
+    expect(open.hasAttribute('aria-busy')).toBe(false);
+    expect(finish.disabled).toBe(false);
+    finish.click();
     await new Promise((r) => setTimeout(r, 0));
     expect(calls).toContain('douyinFinishLogin');
     expect(panel.textContent).toContain('后台尚未恢复');

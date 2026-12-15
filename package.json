@@ -1,6 +1,6 @@
 {
   "name": "cortico-world-social-media",
-  "version": "0.6.17",
+  "version": "0.6.18",
   "type": "module",
   "description": "小鲸鱼爱冲浪：在 B 站、抖音、小红书和贴吧读作品、看评论并特别关注主人。按平台设置闲逛和评论权限，可选语料学习和「去腥处理」，在本机提醒重复口癖，无需额外调用模型审稿。小红书和贴吧为实验接入。",
   "license": "MIT",
@@ -25,8 +25,8 @@
     "api": 6,
     "displayName": "小鲸鱼爱冲浪",
     "describe": "describe.json",
-    "webUiClient": "dist/surf-622d49cd858acbd3.js",
-    "webUiStyle": "dist/surf-664bdc579f27482b.css",
+    "webUiClient": "dist/surf-b3afd932ac799197.js",
+    "webUiStyle": "dist/surf-3cb78f9e9654d2dd.css",
     "tags": [
       "video",
       "browser",
@@ -49,8 +49,8 @@
   },
   "files": [
     "src",
-    "dist/surf-622d49cd858acbd3.js",
-    "dist/surf-664bdc579f27482b.css",
+    "dist/surf-b3afd932ac799197.js",
+    "dist/surf-3cb78f9e9654d2dd.css",
     "describe.json",
     "README.md",
     "CHANGELOG.md",

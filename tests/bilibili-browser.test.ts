@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { chromium, type Browser, type Page } from 'playwright-core';
 import {
   BilibiliBrowserSender,
@@ -38,6 +38,25 @@ describe.skipIf(!findBrowserExecutable())('official page submission boundaries',
   });
   afterAll(async () => {
     await browser?.close();
+  });
+  it('raises the Bilibili login window without refreshing the page', async () => {
+    const ctx = await browser.newContext();
+    await ctx.route('**/*', route => route.fulfill({ body: '<input>', contentType: 'text/html' }));
+    const launch = vi.spyOn(chromium, 'launchPersistentContext').mockResolvedValue(ctx);
+    const sender = new BilibiliBrowserSender('unused', () => '', () => {}, () => findBrowserExecutable()!);
+    try {
+      await sender.openLogin();
+      const page = ctx.pages()[0];
+      const front = vi.spyOn(page, 'bringToFront');
+      await page.locator('input').fill('still here');
+      await sender.openLogin();
+      expect(front).toHaveBeenCalledOnce();
+      expect(await page.locator('input').inputValue()).toBe('still here');
+      expect(launch).toHaveBeenCalledOnce();
+    } finally {
+      launch.mockRestore();
+      await ctx.close();
+    }
   });
   async function fixture(
     options: {

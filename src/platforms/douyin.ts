@@ -242,6 +242,8 @@ export class DouyinPlatform implements SocialPlatform {
   private queue: Promise<unknown> = Promise.resolve();
   private allowedRequest?: import('playwright-core').Request;
   private loginOpen = false;
+  private loginPage?: Page;
+  private loginNavigationFailed = false;
   private lastCacheClear = 0;
   private clearCachePending = false;
   private stopped = false;
@@ -288,6 +290,7 @@ export class DouyinPlatform implements SocialPlatform {
       runtimeNote:
         '后台任务默认结束即退出浏览器，登录资料保留；群聊按间隔重新启动读取。可关闭立即释放以保留连接。登录窗口仅由配置页主动打开。running=false不是启动失败。',
       loginOpen: this.loginOpen,
+      loginNavigationFailed: this.loginOpen && this.loginNavigationFailed,
       windowHiding: {
         enabled: this.hideCompatibilityWindow(),
         state: this.windowHideState,
@@ -417,7 +420,7 @@ export class DouyinPlatform implements SocialPlatform {
       headless: !visible && this.background() && !compatible,
       chromiumSandbox: true,
       ignoreDefaultArgs: ['--unsafely-disable-devtools-self-xss-warnings'],
-      viewport: { width: 1280, height: 900 },
+      viewport: visible ? null : { width: 1280, height: 900 },
       timeout: 20000,
       args: [
         ...browserCacheArgs(this.cacheMB()),
@@ -443,6 +446,8 @@ export class DouyinPlatform implements SocialPlatform {
         this.feedUrl = undefined;
         this.groupIdentityCache = undefined;
         this.loginOpen = false;
+        this.loginPage = undefined;
+        this.loginNavigationFailed = false;
       }
     });
     this.windowHideState = 'off';
@@ -651,7 +656,7 @@ export class DouyinPlatform implements SocialPlatform {
         combined.throwIfAborted();
         if (this.loginOpen)
           throw new PlatformError(
-            '独立Edge正在等待你登录；登录后在配置页点“完成抖音登录”。',
+            '专用 Edge 正在等待你操作，完成后在配置页点“完成登录并检查后台”。',
             'auth',
           );
         if (this.verification?.paused)
@@ -765,20 +770,28 @@ export class DouyinPlatform implements SocialPlatform {
   }
   async openLogin() {
     return this.serial(async () => {
-      if (this.context && this.loginOpen)
-        return {
-          detail: '专用Edge窗口已打开；请处理官网显示的登录或验证，完成后回配置页检查后台。',
-        };
-      if (this.idleTimer) clearTimeout(this.idleTimer);
-      if (this.context) await this.context.close();
-      const ctx = await this.launch(true);
-      this.loginOpen = true;
+      let p = this.loginOpen ? this.loginPage : undefined;
+      if (p && !p.isClosed()) {
+        await p.bringToFront();
+        if (!this.loginNavigationFailed || p.url().startsWith('https://')) {
+          this.loginNavigationFailed = false;
+          return { detail: '已切回专用 Edge 窗口。请在官网处理登录或验证，完成后回配置页检查后台。' };
+        }
+      } else {
+        if (this.idleTimer) clearTimeout(this.idleTimer);
+        if (this.context) await this.context.close();
+        const ctx = await this.launch(true);
+        p = ctx.pages()[0] ?? await ctx.newPage();
+        this.loginPage = p;
+        this.loginOpen = true;
+        await p.bringToFront();
+      }
       try {
-        const p = ctx.pages()[0] || (await ctx.newPage());
         await p.goto(this.verificationReturnUrl ?? ORIGIN + '/jingxuan', {
           waitUntil: 'domcontentloaded',
           timeout: 22000,
         });
+        this.loginNavigationFailed = false;
         const login = p.getByRole('button', { name: '登录', exact: true });
         if (!this.verification && (await login.isVisible().catch(() => false)))
           await login.click({ timeout: 5000 }).catch(() => {});
@@ -786,9 +799,19 @@ export class DouyinPlatform implements SocialPlatform {
           ? '已打开上次受阻的页面。已登录无需重复扫码；若有官网验证请手动完成。若此窗口没有验证提示，也请回配置页点击“完成登录并检查后台”，以实际读取结果判断是否恢复。'
           : '已打开专用Edge；未登录时在其中扫码，已登录则无需重复扫码。完成后回配置页点击“完成登录并检查后台”。';
         return { detail: this.detail };
-      } catch (e) {
-        await ctx.close().catch(() => {});
-        throw new PlatformError('抖音登录页未打开，请稍后重试。', 'network');
+      } catch {
+        // A failed request rejects before Chromium commits its error document.
+        // Let that navigation settle so it cannot interrupt a user's immediate retry.
+        if (p.url() === 'about:blank' && !p.isClosed())
+          await p.waitForURL(url => url.href !== 'about:blank', { waitUntil: 'commit', timeout: 1000 }).catch(() => {});
+        if (p.isClosed()) throw new PlatformError('专用 Edge 窗口已关闭，可以从配置页重新打开。', 'network');
+        this.loginNavigationFailed = !p.url().startsWith('https://');
+        if (!this.loginNavigationFailed) {
+          this.detail = '专用 Edge 已打开，官网仍可能在加载。请在窗口里检查，完成后回配置页检查后台。';
+          return { detail: this.detail };
+        }
+        this.detail = '专用 Edge 窗口已打开，但抖音官网加载失败。可以在 Edge 刷新网页，或回配置页再点一次重试。';
+        return { detail: this.detail, navigationFailed: true };
       }
     });
   }

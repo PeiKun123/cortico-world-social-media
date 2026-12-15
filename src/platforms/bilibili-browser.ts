@@ -372,7 +372,11 @@ export class BilibiliBrowserSender {
   }
   async openLogin() {
     if (this.busy) throw new PlatformError('B站正在处理操作，请完成后再登录。', 'rejected');
-    if (this.loginOpen) return { detail: 'B站官网登录窗口已打开，请在该窗口完成登录。' };
+    if (this.loginOpen) {
+      const page = this.context?.pages().at(-1);
+      if (page) await page.bringToFront();
+      return { detail: 'B站官网登录窗口已打开，请在该窗口完成登录。' };
+    }
     const executablePath = findBrowserExecutable(this.executable());
     if (!executablePath) throw new PlatformError('未找到Chrome或Edge，请在配置中填写浏览器程序。');
     this.busy = true;
@@ -380,7 +384,7 @@ export class BilibiliBrowserSender {
       const context = await chromium.launchPersistentContext(this.profileDir, {
         executablePath,
         headless: false,
-        viewport: { width: 1120, height: 800 },
+        viewport: null,
         timeout: 20000,
         args: browserCacheArgs(this.cacheMB()),
       });
