@@ -106,6 +106,59 @@ function cleanText(v: unknown, max = 8000) {
     .replace(/<[^>]*>/g, '')
     .slice(0, max);
 }
+/** Compare the official echo locally. Never store it or treat user text as a platform notice. */
+export function bilibiliCommentReceipt(
+  payload: Json,
+  transport: 'api' | 'browser',
+  expected?: { target: CommentTarget; accountId: string; message: string },
+): SendReceipt {
+  const d = payload.data ?? {};
+  const state = d.reply?.state;
+  const notices = [d.success_toast, d.toast, d.notice, d.audit_msg, payload.message];
+  let platformNotice: string | undefined;
+  for (const item of notices) {
+    const value = typeof item === 'string' ? item : item?.text ?? item?.message;
+    if (typeof value !== 'string' || value.length > 120 || /无需审核|不需要审核/.test(value)) continue;
+    platformNotice = value.match(
+      /仅(?:自己|本人|你)可见|(?:审核|精选)通过后(?:才可见|可见|展示|显示|公开)|(?:正在|等待|待|进入|需|需要)?审核中|(?:等待|待|进入|需要)审核|(?:等待|需)(?:UP主|作者)精选/,
+    )?.[0];
+    if (platformNotice) break;
+  }
+  const ids = [d.rpid_str, d.rpid, d.reply?.rpid_str, d.reply?.rpid].filter(id => id != null);
+  let receiptId: string;
+  try {
+    receiptId = numericId(ids[0]);
+  } catch {
+    // A moderation notice is diagnostic only. Without a receipt the outcome stays unknown.
+    const hint = platformNotice ? `B站提示「${platformNotice}」。` : '';
+    throw new PlatformError(hint + '平台未返回有效评论编号，请核实是否已发布，不要重发。', 'network');
+  }
+  // An accepted request with contradictory identifiers is an unknown outcome.
+  // Leave reconciliation to the original thread, never infer a rejection.
+  if (ids.some(id => String(id) !== receiptId))
+    throw new PlatformError('B站回执中的评论编号不一致，请核对原楼，不要重发。', 'network');
+  let replyCheck: SendReceipt['replyCheck'];
+  if (expected) {
+    const row = d.reply;
+    let complete = true;
+    for (const [key, value] of Object.entries({ ...expected.target, mid: expected.accountId })) {
+      const fields = [row?.[key], row?.[key + '_str']].filter(field => field != null);
+      if (!fields.length) complete = false;
+      if (fields.some(field => String(field) !== String(value)))
+        throw new PlatformError('B站回执的账号、作品或楼层与提交目标不符，请核对原楼，不要重发。', 'network');
+    }
+    const echo = row?.content?.message;
+    replyCheck = typeof echo !== 'string' ? 'incomplete' : echo !== expected.message
+      ? 'different-text' : complete ? 'matched' : 'incomplete';
+  }
+  return {
+    receiptId,
+    transport,
+    ...(replyCheck ? { replyCheck } : {}),
+    ...(typeof state === 'number' || state === '17' ? { platformState: Number(state) } : {}),
+    ...(platformNotice ? { platformNotice } : {}),
+  };
+}
 export class BilibiliPlatform implements SocialPlatform {
   readonly id = 'bilibili';
   normalizeTarget = normalizeTarget;
@@ -231,6 +284,14 @@ export class BilibiliPlatform implements SocialPlatform {
     signal?: AbortSignal,
     form?: Record<string, string | number>,
   ): Promise<Json> {
+    return (await this.requestEnvelope(path, params, signal, form)).data ?? {};
+  }
+  private async requestEnvelope(
+    path: string,
+    params: Record<string, string | number>,
+    signal?: AbortSignal,
+    form?: Record<string, string | number>,
+  ): Promise<Json> {
     const url = new URL(path, API);
     if (![API, PASSPORT].includes(url.origin)) throw new PlatformError('请求目标无效');
     for (const [k, v] of Object.entries(params)) url.searchParams.set(k, String(v));
@@ -254,9 +315,10 @@ export class BilibiliPlatform implements SocialPlatform {
       throw new PlatformError(
         `B站返回 ${data.code}：${cleanText(data.message || '请求未获准', 160)}`,
         kind,
+        typeof data.code === 'number' ? data.code : undefined,
       );
     }
-    return data.data ?? {};
+    return data;
   }
   async account(signal?: AbortSignal): Promise<Account> {
     if (!this.cookie()) throw new PlatformError('尚未登录，请在面板中扫码登录。', 'auth');
@@ -361,6 +423,7 @@ export class BilibiliPlatform implements SocialPlatform {
       title: cleanText(d.title, 200),
       description: cleanText(d.desc),
       author: cleanText(d.owner?.name, 80),
+      ...(d.owner?.mid != null ? { ownerId: numericId(d.owner.mid) } : {}),
       durationSec: Number(p.duration),
       cover: String(d.pic ?? ''),
       url: `https://www.bilibili.com/video/${d.bvid}?p=${part}`,
@@ -550,7 +613,7 @@ export class BilibiliPlatform implements SocialPlatform {
           .some((v) => v.trim() === 'DedeUserID=' + expectedAccountId))
     )
       throw new PlatformError('发送前账号已变化或与预期不符，尚未提交。', 'auth');
-    const d = await this.request('/x/v2/reply/add', params, signal, {
+    const response = await this.requestEnvelope('/x/v2/reply/add', params, signal, {
       ...t,
       message,
       csrf,
@@ -559,13 +622,33 @@ export class BilibiliPlatform implements SocialPlatform {
       gaia_source: 'main_web',
       statistics: JSON.stringify({ appId: 100, platform: 5 }),
     });
-    const receiptId = d.rpid_str ?? d.rpid ?? d.reply?.rpid_str ?? d.reply?.rpid;
-    if (!receiptId) throw new PlatformError('平台未返回评论编号，请核实是否已发布。', 'network');
-    return {
-      receiptId: numericId(receiptId),
-      transport: 'api',
-      ...(typeof d.reply?.state === 'number' ? { platformState: d.reply.state } : {}),
-    };
+    return bilibiliCommentReceipt(response, 'api', expectedAccountId
+      ? { target: t, accountId: expectedAccountId, message } : undefined);
+  }
+  // A slow page can close after dispatch but before the response arrives.
+  // Only reconcile a complete, single-page thread. A partial read, a similar
+  // message, or a match on a different parent must leave the outcome unknown.
+  async findOwnComment(input: CommentTarget, text: string, accountId: string, signal?: AbortSignal, createdAt?: string) {
+    const t = normalizeTarget(input);
+    const start = Math.floor(Date.parse(createdAt ?? '') / 1000);
+    const session = this.currentCookie();
+    if (t.type !== 1 || t.root === '0' || !Number.isFinite(start) || !text ||
+        !session.split(';').some(part => part.trim() === 'DedeUserID=' + accountId)) return;
+    const limit = AbortSignal.timeout(8000);
+    const read = signal ? AbortSignal.any([signal, limit]) : limit;
+    const d = await this.request('/x/v2/reply/reply',
+      { oid: t.oid, type: t.type, root: t.root, pn: 1, ps: 20 }, read);
+    const id = (r: Json) => String(r.rpid_str ?? r.rpid ?? '');
+    const sameWork = (r: Json) => String(r.oid_str ?? r.oid) === t.oid && Number(r.type) === t.type;
+    const rows: Json[] = d.replies;
+    if (read.aborted || this.currentCookie() !== session || !d.root || id(d.root) !== t.root || !sameWork(d.root) ||
+        !Array.isArray(rows) || !rows.length || rows.length > 20 || d.page?.count !== rows.length ||
+        new Set(rows.map(id)).size !== rows.length || rows.some(r=>!sameWork(r) ||
+          String(r.root_str ?? r.root) !== t.root || !/^[1-9]\d*$/.test(id(r)))) return;
+    const matches = rows.filter(r => String(r.mid ?? r.member?.mid) === accountId &&
+      String(r.parent_str ?? r.parent) === t.parent && r.content?.message === text &&
+      Number.isSafeInteger(r.ctime) && r.ctime >= start && r.ctime <= start + 90);
+    if (matches.length === 1) return numericId(id(matches[0]));
   }
   async checkVisibility(
     input: CommentTarget,
@@ -576,6 +659,7 @@ export class BilibiliPlatform implements SocialPlatform {
     const id = numericId(receiptId);
     const budget = AbortSignal.timeout(8000);
     const checkSignal = signal ? AbortSignal.any([signal, budget]) : budget;
+    let guestCheck: VisibilityReport['guestCheck'] = 'inconclusive';
     const report = (
       status: VisibilityReport['status'],
       detail: string,
@@ -583,71 +667,116 @@ export class BilibiliPlatform implements SocialPlatform {
     ): VisibilityReport => ({
       status,
       detail,
+      guestCheck,
       checkedAt: new Date().toISOString(),
       ...(platformState === undefined ? {} : { platformState }),
     });
-    const find = (d: Json): Json | undefined => {
-      const roots = [d.root, ...(d.replies ?? []), ...(d.top_replies ?? []), d.top?.upper].filter(
-        Boolean,
-      );
-      return roots
-        .flatMap((r) => [r, ...(r.replies ?? [])])
-        .find((r) => String(r.rpid_str ?? r.rpid) === id);
+    const rowId = (r?: Json) => String(r?.rpid_str ?? r?.rpid ?? '');
+    const sameArea = (r: Json) =>
+      ((r.oid_str ?? r.oid) == null || String(r.oid_str ?? r.oid) === t.oid) &&
+      (r.type == null || String(r.type) === String(t.type));
+    const matchesFloor = (r: Json) => {
+      const root = r.root_str ?? r.root;
+      const parent = r.parent_str ?? r.parent;
+      return sameArea(r) && (root == null || String(root) === t.root) &&
+        (parent == null || String(parent) === t.parent);
     };
+    // Some list variants omit state. An explicit abnormal state can be a placeholder.
+    const guestRowVisible = (r: Json) => r.state === undefined || r.state === 0 || r.state === '0';
+    const uncertainState = () => report('unconfirmed', '访客列表中的主楼或回复状态异常，暂不能确认公开。请勿重复发布。');
+    const inThread = async (client: BilibiliPlatform) => {
+      const root = t.root === '0' ? id : t.root;
+      const seen = new Set<string>();
+      let rootSeen = false, expectedCount: number | undefined;
+      for (let pn = 1; pn <= 4; pn++) {
+        const d = await client.request('/x/v2/reply/reply',
+          { oid: t.oid, type: t.type, root, pn, ps: 20 }, checkSignal);
+        if (d.root && (rowId(d.root) !== root || !sameArea(d.root) ||
+            String(d.root.root_str ?? d.root.root ?? '0') !== '0'))
+          return { mismatch: true };
+        if (t.root === '0') return { row: d.root as Json | undefined };
+        if (client !== this && d.root && !guestRowVisible(d.root)) return { uncertainRoot: true };
+        if (d.root && guestRowVisible(d.root)) rootSeen = true;
+        const rows: Json[] = d.replies ?? [];
+        const row = rows.find(r => rowId(r) === id);
+        if (row) return { row };
+        // A missing receipt is meaningful only after seeing the actual target and
+        // covering the entire thread, without pagination gaps or duplicate pages.
+        for (const entry of rows) {
+          if (sameArea(entry) && String(entry.root_str ?? entry.root ?? root) === root &&
+              guestRowVisible(entry) && /^[1-9]\d*$/.test(rowId(entry))) seen.add(rowId(entry));
+        }
+        const count = d.page?.count;
+        if (!Number.isSafeInteger(count) || count < 0) break;
+        expectedCount ??= count;
+        if (pn * 20 >= count) {
+          const complete = rootSeen && (t.parent === root || seen.has(t.parent)) &&
+            expectedCount === count && seen.size === count &&
+            (Array.isArray(d.replies) || d.replies === null);
+          return { complete };
+        }
+      }
+      return {};
+    };
+    const mismatch = () => report('unconfirmed', '返回的作品或楼层不符。请核对原楼，勿重复发布。');
     // A detail endpoint alone can expose comments still under review. Require guest list membership.
     const guest = new BilibiliPlatform(() => '', this.fetcher);
     try {
-      let d =
-        t.root === '0'
-          ? await guest.wbi(
-              '/x/v2/reply/wbi/main',
-              {
-                oid: t.oid,
-                type: t.type,
-                mode: 2,
-                seek_rpid: id,
-                pagination_str: JSON.stringify({ offset: '' }),
-              },
-              checkSignal,
-            )
-          : await guest.request(
-              '/x/v2/reply/reply',
-              { oid: t.oid, type: t.type, root: t.root, pn: 1, ps: 20 },
-              checkSignal,
-            );
-      let r = find(d);
-      for (let pn = 2; !r && t.root !== '0' && pn <= 4 && (pn - 1) * 20 < Number(d.page?.count); pn++) {
-        d = await guest.request('/x/v2/reply/reply', { oid: t.oid, type: t.type, root: t.root, pn, ps: 20 }, checkSignal);
-        r = find(d);
+      let r: Json | undefined;
+      if (t.root === '0') {
+        const d = await guest.wbi('/x/v2/reply/wbi/main', {
+          oid: t.oid, type: t.type, mode: 2, seek_rpid: id,
+          pagination_str: JSON.stringify({ offset: '' }),
+        }, checkSignal);
+        r = [...(d.replies ?? []), ...(d.top_replies ?? []), d.top?.upper]
+          .find(row => rowId(row) === id);
+        if (!r && Array.isArray(d.replies) && d.cursor?.is_begin === true && d.cursor.is_end === true)
+          guestCheck = 'absent';
+      } else {
+        const result = await inThread(guest);
+        if (result.mismatch) return mismatch();
+        if (result.uncertainRoot) return uncertainState();
+        if (result.complete) guestCheck = 'absent';
+        r = result.row;
       }
-      if (r && r.state !== 17)
+      if (r && !matchesFloor(r)) return mismatch();
+      if (r && Number(r.state) !== 17) {
+        if (!guestRowVisible(r)) return uncertainState();
+        guestCheck = 'visible';
         return report(
           'public',
           '已在未登录访客的评论列表中读到本条评论；可见性可能随后变化。',
-          r.state,
+          typeof r.state === 'number' ? r.state : undefined,
         );
+      }
     } catch {
       // A failed or incomplete guest read is not evidence of a moderation decision.
     }
+    const guestDetail = guestCheck === 'absent'
+      ? (t.root === '0' ? '访客已查完评论列表，未找到本条。' : '访客已查完该楼回复，未找到本条。')
+      : '访客侧未能独立核实。';
     try {
-      const d = await this.request(
-        '/x/v2/reply/reply',
-        { oid: t.oid, type: t.type, root: t.root === '0' ? id : t.root, pn: 1, ps: 20 },
-        checkSignal,
-      );
-      const r = find(d);
-      if (r?.state === 17)
+      const { row: r, mismatch: wrongRoot, complete } = this.currentCookie() ? await inThread(this) : {};
+      if (wrongRoot || (r && !matchesFloor(r))) return mismatch();
+      if (r && Number(r.state) === 17)
         return report(
           'self-only',
-          'B站明确返回仅自己可见（state 17），未确认公开。World 无法改写平台审核结果，请勿自动重复发布。',
+          (t.root !== '0' && (r.parent_str ?? r.parent) != null && (r.root_str ?? r.root) != null
+            ? '已在目标楼层核对到本人回复，' : '') +
+          '本人账号查询返回仅自己可见（state 17）。' +
+          guestDetail + '请勿重复发布。',
           17,
         );
+      if (guestCheck === 'absent' && complete)
+        return report('unconfirmed', '访客和发送账号都已查完该楼回复，暂时都没找到这条。已保留回执，原因未知，请勿重发。');
+      if (r && guestCheck === 'absent' && guestRowVisible(r))
+        return report('unconfirmed', guestDetail + '发送账号在原楼读到了这条回复，仍需复查公开状态。请勿重发。');
     } catch {
       // Preserve the original send receipt even when verification cannot complete.
     }
     return report(
       'unconfirmed',
-      '尚未在访客评论列表中核实：可能等待审核、分页未覆盖或读取受限；不能据此断言仅自己可见。可稍后复查，不要重复发布。',
+      guestDetail + '暂不能判定仅自己可见，可稍后复查，勿重复发布。',
     );
   }
   async qrGenerate(signal?: AbortSignal) {

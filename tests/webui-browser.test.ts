@@ -1,7 +1,7 @@
 import { SOCIALMEDIA_DEFAULTS } from '../src/config.ts';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { readFileSync } from 'node:fs';
-import { chromium, type Browser, type Page } from 'playwright-core';
+import { chromium, type Browser } from 'playwright-core';
 import { findBrowserExecutable } from '../src/platforms/bilibili-browser.ts';
 const ui = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).cortico;
 describe.skipIf(!findBrowserExecutable())('timeline in a real browser', () => {
@@ -79,6 +79,73 @@ describe.skipIf(!findBrowserExecutable())('timeline in a real browser', () => {
     else await page.locator('.sm-video').first().waitFor();
     return page;
   }
+  it('checks an exact Bilibili receipt without publishing again', async () => {
+    const page = await fixture(700);
+    try {
+      const work = page.locator('.sm-video').first();
+      await work.locator('summary').first().click();
+      await work.locator('.sm-receipt summary').first().click();
+      const recheck = work.getByRole('button', { name: '复查公开状态' }).first();
+      expect(await recheck.getAttribute('title')).toContain('不会重新发送');
+      await page.evaluate(() => { (window as any).calls.length = 0; });
+      await recheck.click();
+      expect(await page.evaluate(() => (window as any).calls)).toEqual(['verify', 'status']);
+    } finally { await page.close(); }
+  });
+  it('shows browser timing, visibility warnings and platform filters on a narrow desk', async () => {
+    const page = await fixture(390);
+    try {
+      await page.evaluate(() => {
+        const w = window as any;
+        const state = w.testState;
+        state.platforms = ['bilibili', 'douyin'].map(id => ({id, enabled:true, monitor:true, posting:true}));
+        const base = state.outbox[0];
+        state.outbox.push(...['sent','rejected','unknown','sending'].map((status, i) => ({
+          ...base, id:'rate'+i, platform:'douyin', status, visibility:{status:'unconfirmed'},
+          createdAt:new Date(Date.now()-(i===2?2:0)*86400000).toISOString(),
+        })));
+        const sample = {tabs:1, running:true, pending:1, next:'群聊', mode:'均衡',
+          recent:[{label:'读取评论', wait:300, startup:500, navigation:1200, work:900, reused:true, at:Date.now(), ok:true}],
+          heap:{bytes:12*1048576, at:Date.now()}};
+        state.activity = {douyin:sample, bilibili:{...sample, mode:'按需启动'}, streak:5, pauseUntil:Date.now()+80000, phase:'idle',
+          biliDrafts:[{id:'new', text:'草稿'.repeat(140), title:'X'.repeat(110), original:'Y'.repeat(140),
+            createdAt:new Date().toISOString(), target:{ type:1, oid:'1', root:'2', parent:'3' }}]};
+        w.refreshers.forEach((fn: () => void) => fn());
+      });
+      const meter = page.locator('.sm-meter[data-platform=douyin]');
+      const diagnostics = page.locator('.sm-diagnostics');
+      await diagnostics.waitFor();
+      expect(await meter.isVisible()).toBe(false);
+      expect(await page.locator('.sm-traces').count()).toBe(0);
+      await diagnostics.locator('summary').click();
+      expect(await meter.innerText()).toContain('复用');
+      expect(await meter.innerText()).toContain('2.9 秒');
+      const bili = page.locator('.sm-meter[data-platform=bilibili]');
+      expect(await bili.innerText()).toContain('不影响新评论');
+      expect(await bili.innerText()).not.toContain('暂缓发评');
+      expect(await page.locator('.sm-route-help').innerText()).toContain('最近 5 条');
+      const drafts = page.locator('.sm-bili-drafts');
+      await drafts.locator('summary').click();
+      expect(await drafts.getByRole('button', { name: '复制草稿' }).isVisible()).toBe(true);
+      expect(await drafts.locator('.sm-draft-list').evaluate(el => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
+      await page.locator('.sm-routes button[data-platform=douyin]').click();
+      expect(await drafts.isVisible()).toBe(false);
+      expect(await page.locator('.sm-route-help').innerText()).not.toContain('最近 5 条');
+      expect(await bili.isVisible()).toBe(false);
+      expect(await meter.isVisible()).toBe(true);
+      expect(await page.locator('.sm-rates').isVisible()).toBe(false);
+      await page.locator('.sm-rate-fold > summary').click();
+      expect(await page.locator('.sm-rates').innerText()).toContain('受理率 50%');
+      expect(await page.locator('.sm-rates').innerText()).toContain('受理率 33.3%');
+      expect(await page.locator('.sm-rates').innerText()).toContain('公开待核验 1');
+      expect(await page.locator('.sm-rates').innerText()).toContain('公开率 —');
+      expect(await page.locator('.sm-rates').innerText()).not.toContain('公开率 0%');
+      expect(await page.locator('.sm-rates').evaluate(el => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
+      await page.locator('.sm-routes button[data-platform=bilibili]').click();
+      expect(await page.locator('.sm-rates').innerText()).toContain('暂无发送');
+      expect(await page.evaluate(() => document.querySelector('#host')!.scrollWidth <= document.querySelector('#host')!.clientWidth + 1)).toBe(true);
+    } finally { await page.close(); }
+  });
   it.each([false, true])('aligns capped Cortico panels on wide screens (settings=%s)', async settings => {
     const page = await fixture(1920, settings);
     try {
@@ -199,6 +266,80 @@ describe.skipIf(!findBrowserExecutable())('timeline in a real browser', () => {
       await page.locator('.sm-routes [data-platform=bilibili]').click();
       await bili.getByText('@主人 值得分享的内容').waitFor();
       expect(await side.evaluate(n => n.scrollWidth <= n.clientWidth)).toBe(true);
+    } finally { await page.close(); }
+  });
+
+  it('navigates from a visibility warning to matching records and resets every filter locally', async () => {
+    const page = await fixture(390);
+    try {
+      await page.evaluate(() => {
+        const w = window as any;
+        w.testState.platforms = ['bilibili', 'douyin'].map(id => ({id, enabled: true, posting: true}));
+        w.testState.activity = {streak: 4};
+        w.testState.outbox[0].visibility.status = 'self-only';
+        w.refreshers.forEach((fn: () => void) => fn());
+      });
+      const period = page.getByLabel('统计与记录时间范围');
+      const visibility = page.locator('.sm-counters [data-kind=private]');
+      const reset = page.getByRole('button', {name: '重置筛选'});
+      await page.locator('.sm-route-help button').waitFor();
+      await period.selectOption('7');
+      await page.getByLabel('互动排序').selectOption('oldest');
+      await page.getByLabel('搜索互动').fill('其他内容');
+      await page.locator('.sm-route-help button').click();
+      expect(await period.inputValue()).toBe('0');
+      expect(await page.getByLabel('搜索互动').inputValue()).toBe('');
+      expect(await page.getByLabel('互动排序').inputValue()).toBe('newest');
+      expect(await page.getByLabel('筛选平台').inputValue()).toBe('bilibili');
+      expect(await visibility.getAttribute('aria-pressed')).toBe('true');
+      expect(await page.locator('.sm-video').count()).toBe(1);
+      const work = page.locator('.sm-video-header');
+      expect(await work.innerText()).toContain('1 条仅自己可见');
+      await work.click();
+      await page.locator('.sm-event[data-match]').waitFor();
+      await visibility.click();
+      expect(await page.locator('.sm-video').count()).toBe(12);
+      await reset.click();
+      await period.selectOption('1');
+      await reset.click();
+      expect(await period.inputValue()).toBe('0');
+      expect(await reset.isVisible()).toBe(false);
+      await page.locator('.sm-feed-heading .sm-jump').first().click();
+      expect(await page.locator('.sm-activity h3:focus').count()).toBe(1);
+      await page.locator('.sm-activity-empty [data-platform=douyin]').click();
+      expect(await page.getByLabel('筛选平台').inputValue()).toBe('douyin');
+      expect(await page.locator('.sm-route-help').isVisible()).toBe(false);
+      expect(await page.evaluate(() => (window as any).calls.filter((m: string) => m !== 'status'))).toEqual([]);
+    } finally { await page.close(); }
+  });
+
+  it('keeps unfinished Chinese input out of filters and respects collapsed matches on refresh', async () => {
+    const page = await fixture(420);
+    try {
+      const search = page.getByLabel('搜索互动');
+      await search.evaluate(input => {
+        (input as HTMLInputElement).value = 'kaifa';
+        input.dispatchEvent(new InputEvent('input', {isComposing: true}));
+        const w = window as any;
+        w.testState.outbox[0].text = '有变化的原文';
+        w.refreshers.forEach((fn: () => void) => fn());
+      });
+      await page.waitForFunction(() => (window as any).calls.length > 1);
+      expect(await page.locator('.sm-video').count()).toBe(12);
+      await search.evaluate(input => {
+        (input as HTMLInputElement).value = '开发日志 11';
+        input.dispatchEvent(new CompositionEvent('compositionend'));
+      });
+      await page.locator('.sm-video[open] .sm-event').waitFor();
+      await page.locator('.sm-video-header').click();
+      await page.locator('.sm-video-body').waitFor({state: 'detached'});
+      await page.evaluate(() => {
+        const w = window as any;
+        w.testState.videos[11].title += ' 更新后';
+        w.refreshers.forEach((fn: () => void) => fn());
+      });
+      await page.getByText('关于小细节的开发日志 11 更新后').waitFor();
+      expect(await page.locator('.sm-video[open]').count()).toBe(0);
     } finally { await page.close(); }
   });
 
@@ -465,6 +606,17 @@ describe.skipIf(!findBrowserExecutable())('timeline in a real browser', () => {
         document.querySelector('.sm-work-pager')?.textContent?.includes('500个作品'),
       );
       expect(await nav.locator('.sm-page-number').count()).toBeLessThanOrEqual(7);
+      for (let i = 0; i < 10; i++) {
+        await nav.getByRole('button', { name: '下一页', exact: true }).evaluate(node => (node as HTMLElement).click());
+      }
+      expect(await nav.locator('[aria-current=page]').innerText()).toBe('11');
+      for (const width of [1210, 900, 540, 320]) {
+        await page.setViewportSize({width, height: 880});
+        expect(await nav.getByRole('button').evaluateAll(nodes =>
+          new Set(nodes.map(n => Math.round(n.getBoundingClientRect().top))).size,
+        )).toBe(1);
+        expect(await nav.evaluate(n => n.scrollWidth <= n.clientWidth)).toBe(true);
+      }
       await nav.getByRole('button', { name: '25', exact: true }).click();
       expect(await nav.locator('[aria-current=page]').innerText()).toBe('25');
       expect(await nav.getByRole('button', { name: '下一页', exact: true }).isDisabled()).toBe(

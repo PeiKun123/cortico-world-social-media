@@ -71,7 +71,7 @@ describe.skipIf(!findBrowserExecutable())('Bilibili dynamic real-browser read bo
   it('blocks opaque gateway and ordinary write requests, reads only the exact creator and releases the context', async () => {
     const context = await browser.newContext();
     await context.setOffline(true);
-    const page = await context.newPage();
+    await context.newPage();
     let writes = 0;
     await context.route('**/*', async (route) => {
       const r = route.request(),
@@ -80,6 +80,11 @@ describe.skipIf(!findBrowserExecutable())('Bilibili dynamic real-browser read bo
         writes++;
         return route.abort();
       }
+      if (u.pathname === '/x/web-interface/nav')
+        return route.fulfill({
+          headers: {'access-control-allow-origin':'https://www.bilibili.com','access-control-allow-credentials':'true'},
+          json: { code: 0, data: { isLogin: true, mid: 42, uname: '测试' } },
+        });
       if (u.pathname === '/x/polymer/web-dynamic/v1/feed/space')
         return route.fulfill({
           contentType: 'application/json',
@@ -92,20 +97,26 @@ describe.skipIf(!findBrowserExecutable())('Bilibili dynamic real-browser read bo
     });
     const sender = new BilibiliBrowserSender(
       'unused',
-      () => 'same-session',
+      () => 'SESSDATA=test; bili_jct=test; DedeUserID=42',
       () => {},
       () => '',
       () => false,
     );
-    vi.spyOn(sender as any, 'open').mockResolvedValue({
-      page,
-      context,
-      account: { id: '42', name: '测试' },
-    });
-    const r = await sender.readDynamics({ ownerId: '7', limit: 3 }, undefined, '42');
-    expect(r.items[0].id).toBe('1261990610011684873');
-    expect(r.accountId).toBe('42');
-    expect(writes).toBe(0);
+    // open() installs the read-only context routes. Only replace the browser
+    // launch, so both the initial navigation and a reused tab exercise them.
+    const launch = vi.spyOn(chromium, 'launchPersistentContext').mockResolvedValue(context);
+    try {
+      for (let i = 0; i < 2; i++) {
+        const r = await sender.readDynamics({ ownerId: '7', limit: 3 }, undefined, '42');
+        expect(r.items[0].id).toBe('1261990610011684873');
+        expect(r.accountId).toBe('42');
+        expect(writes).toBe(0);
+      }
+      expect(launch).toHaveBeenCalledOnce();
+    } finally {
+      launch.mockRestore();
+      await sender.stop();
+    }
     expect(browser.contexts()).toHaveLength(0);
   });
 });

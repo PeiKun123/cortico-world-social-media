@@ -1,5 +1,6 @@
 import { tiebaFloorUrl } from './public-post-policy.ts';
 import { ROAMING_PLATFORMS } from './config.ts';
+import { isReplyReceipt } from './platform.ts';
 import type {
   CommentTarget,
   InboxItem,
@@ -19,6 +20,27 @@ export function deliveryGroup(r: SendRecord): InteractionFilter | undefined {
     : r.visibility?.status === 'self-only'
       ? 'private'
       : 'verify';
+}
+// Show the elapsed time of an actual check. A late poll cannot supply a missing
+// earlier result, and a later manual check must not rewrite the original samples.
+export function replyCheckpoints(r: SendRecord, now = Date.now()) {
+  if (r.platform !== 'bilibili' || r.target.type !== 1 || r.target.root === '0' ||
+      !r.acknowledgedAt || !r.receiptId || r.status !== 'sent') return '';
+  const ack = Date.parse(r.acknowledgedAt);
+  if (!Number.isFinite(ack)) return '';
+  const label = { visible: '访客可见', absent: '访客未见', inconclusive: '未核实' };
+  const sample = (minutes: number, at?: string, result?: SendRecord['visibilityLateResult']) => {
+    const elapsed = at ? Math.floor((Date.parse(at) - ack) / 60000) : NaN;
+    const actual = elapsed >= 0 ? elapsed : minutes;
+    const missed = minutes === 5 && (now - ack >= 30 * 60000 || !!r.visibilityLateCheckAt);
+    const pending = !at && !missed && now - ack < 86400000;
+    return actual + ' 分钟后 · ' + (result ? label[result] : pending ? '待复查' : '未核实');
+  };
+  return [
+    ...(r.visibilityImmediateResult ? ['首查 · ' + label[r.visibilityImmediateResult]] : []),
+    sample(5, r.visibilityFollowupAt, r.visibilityFollowupResult),
+    sample(30, r.visibilityLateCheckAt, r.visibilityLateResult),
+  ].join('　');
 }
 export function matchesEntry(e: InteractionEntry, filter: InteractionFilter) {
   if (filter === 'all') return true;
@@ -161,7 +183,11 @@ export function buildInteractions(
     }
     thread.entries.push(e);
   };
-  for (const i of inbox)
+  const replies = new Map(outbox.filter(r => r.inboxId && r.status === 'sent' && r.receiptId)
+    .map(r => [r.inboxId, r]));
+  for (const i of inbox) {
+    const reply = replies.get(i.id);
+    const answeredAfterSkip = i.handling && reply && isReplyReceipt(i, reply);
     add(
       i.platform,
       {
@@ -179,7 +205,7 @@ export function buildInteractions(
                 : i.notificationType === 'reply'
                   ? '收到回复'
                   : '收到评论',
-        status: i.handling ? '已跳过' : i.status === 'pending' ? '待回应' : '已处理',
+        status: answeredAfterSkip ? '后续已回复' : i.handling ? '已跳过' : i.status === 'pending' ? '待回应' : '已处理',
         pending: i.status === 'pending',
         text: i.text,
         author: i.author,
@@ -189,12 +215,16 @@ export function buildInteractions(
       },
       i.url,
     );
+  }
   for (const r of outbox) {
     const visibility = { public: '访客可见', 'self-only': '仅自己可见', unconfirmed: '公开待核验' };
     const status =
       r.status === 'sent'
         ? r.visibility
-          ? (r.visibility.status === 'unconfirmed' && r.receiptId ? '已有回执 · 公开待核验' : visibility[r.visibility.status])
+          ? (r.visibility.status === 'unconfirmed' && r.receiptId
+            ? r.platform === 'bilibili' && r.visibility.guestCheck === 'absent' && r.visibilityLateResult === 'absent'
+              ? '访客未见 · 原因未明' : '已有回执 · 公开待核验'
+            : visibility[r.visibility.status])
           : (r.receiptId ? '已有回执 · 公开待核验' : '公开待核验')
         : { sending: '发送中', unknown: '发送待核对', rejected: '未发出' }[r.status];
     const quote =
@@ -227,24 +257,25 @@ export function filterInteractions(
   query: string,
 ) {
   const q = query.trim().toLocaleLowerCase();
-  return groups
-    .map((g) => ({
-      ...g,
-      threads: g.threads.filter((t) => {
-        const match = t.entries.some(e => matchesEntry(e, filter));
-        return (
-          match &&
-          (!q ||
-            [
-              g.video.title,
-              g.video.aid,
-              ...t.entries.flatMap((e) => [e.text, e.author, e.quote?.text || '']),
-            ]
-              .join(' ')
-              .toLocaleLowerCase()
-              .includes(q))
-        );
-      }),
-    }))
-    .filter((g) => g.threads.length);
+  if (!q && filter === 'all') return [...groups];
+  const results: InteractionGroup[] = [];
+  for (const group of groups) {
+    const byWork = !q || [group.video.title, group.video.aid, group.video.author]
+      .some(value => value?.toLocaleLowerCase().includes(q));
+    // Keep the conversation for context, but don't use unrelated events for its date.
+    const hits = [];
+    for (const thread of group.threads) {
+      let latest = -1, found = byWork;
+      for (const entry of thread.entries) {
+        if (matchesEntry(entry, filter)) latest = Math.max(latest, entry.at);
+        if (!found) found = [entry.text, entry.author, entry.quote?.text, entry.quote?.author]
+          .some(value => value?.toLocaleLowerCase().includes(q));
+      }
+      if (found && latest >= 0) hits.push({ thread, latest });
+    }
+    if (!hits.length) continue;
+    hits.sort((a, b) => b.latest - a.latest);
+    results.push({ ...group, latestAt: hits[0].latest, threads: hits.map(hit => hit.thread) });
+  }
+  return results.sort((a, b) => b.latestAt - a.latestAt);
 }

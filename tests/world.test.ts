@@ -1,10 +1,61 @@
 // Offline fixtures: account 42, cookie values, device IDs and QR keys below are synthetic test inputs.
 import { SocialStore } from '../src/store.ts';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { SocialMediaWorld, commentNotice, prepareSummary } from '../src/world.ts';
+import { SOCIALMEDIA } from '../src/definition.ts';
+import { findBilibiliExecutable, findBrowserExecutable } from '../src/platforms/bilibili-browser.ts';
+
+it('selects the dedicated window for a new Windows Edge install without enabling posting', async () => {
+  const { cfg, world } = setup();
+  const edge = process.platform === 'win32' && /[\\/]msedge\.exe$/i.test(findBilibiliExecutable() ?? '');
+  try {
+    expect(cfg.browser.officialWindow).toBe(edge);
+    expect(world.browserSender.status().officialWindow).toBe(edge);
+    expect(cfg.platforms.bilibili.posting).toMatchObject({enabled: false, transport: 'browser'});
+    expect(SOCIALMEDIA.defaults().browser.officialWindow).toBeNull();
+  } finally { await world.stop(); }
+});
+
+it.each(['saved-login', 'existing-profile', 'locked-metadata', 'explicit-on', 'explicit-off', 'explicit-path', 'official-profile'])(
+  'resolves window mode after merging pre-0.7 settings without rewriting the deployment (%s)', async scenario => {
+    const base = mkdtempSync(join(tmpdir(), 'socialmedia-upgrade-'));
+    dirs.push(base);
+    const cfg = SOCIALMEDIA.defaults();
+    const legacy = { background: false, executableFile: '' };
+    Object.assign(cfg.browser, legacy);
+    cfg.platforms.bilibili.posting.enabled = true;
+    if (scenario === 'explicit-on') cfg.browser.officialWindow = true;
+    if (scenario === 'explicit-off') cfg.browser.officialWindow = false;
+    if (scenario === 'explicit-path') cfg.browser.executableFile = 'missing-browser.exe';
+    if (['existing-profile', 'official-profile', 'locked-metadata'].includes(scenario)) {
+      const profile = join(base, 'socialmedia', 'browser-profile' + (scenario === 'official-profile' ? '-edge-bili' : ''));
+      mkdirSync(profile, { recursive: true });
+      if (scenario === 'locked-metadata') mkdirSync(join(profile, 'Last Browser'));
+      else writeFileSync(join(profile, 'Last Browser'), 'C:\\untrusted\\chrome.exe\0', 'utf16le');
+    }
+    const persist = vi.fn(), storeSecret = vi.fn();
+    const ctx = { cfg, dataDir: base, timezone: 'UTC', persist, storeSecret,
+      secret: () => ['saved-login', 'explicit-on', 'official-profile'].includes(scenario) ? 'synthetic' : '',
+    } as unknown as WorldContext<typeof cfg>;
+    const w = SOCIALMEDIA.create(ctx) as SocialMediaWorld;
+    try {
+      const edge = process.platform === 'win32' && /[\\/]msedge\.exe$/i.test(findBilibiliExecutable() ?? '');
+      const expected = scenario === 'explicit-on' || (scenario === 'official-profile' && edge);
+      expect(w.browserSender.status().officialWindow).toBe(expected);
+      expect(cfg.browser.officialWindow).toBe(expected);
+      expect(cfg.browser.background).toBe(false);
+      expect(cfg.platforms.bilibili.posting.enabled).toBe(true);
+      if (scenario === 'explicit-path') expect(w.browserSender.status().available).toBe(false);
+      if (scenario === 'existing-profile' && process.platform === 'win32') {
+        expect((w.browserSender as any).executable()).toBe(findBrowserExecutable() ?? '');
+      }
+      expect(persist).not.toHaveBeenCalled();
+      expect(storeSecret).not.toHaveBeenCalled();
+    } finally { await w.stop(); }
+});
 
 it('keeps exact reply routing, image and retry context in compact notifications', () => {
   const target = { type: 1, oid: '123', root: '4', parent: '5' };
@@ -137,8 +188,9 @@ describe('Cortico integration', () => {
     expect(await ui.invoke!('settings', 'status', ['compact'])).toMatchObject({ inbox: [], outbox: [] });
     await world.stop();
   });
-  it('exposes neither cookies nor login keys in tools, state or prefix', async () => {
+  it('exposes neither cookies nor QR login keys in tools, state or prefix in legacy mode', async () => {
     const x = setup();
+    x.cfg.browser.officialWindow = false;
     await x.world.webUi().invoke!('desk', 'cookie', [
       'SESSDATA=private-session; bili_jct=private-csrf',
     ]);
@@ -168,6 +220,14 @@ describe('Cortico integration', () => {
     const result = await tool.handler({ platform: 'douyin', video: '123' }, {} as never);
     expect(result).toMatchObject({ failed: true, text: expect.stringContaining('已关闭') });
   });
+});
+
+it('rejects the former diagnostic dispatch path without reading or sending comments', async () => {
+  const x = setup();
+  for (const action of ['prepare', 'publish', 'comments'])
+    await expect(x.world.webUi().invoke!('settings', 'commentOperation', [action, { platform: 'bilibili' }, 'watch']))
+      .rejects.toThrow('未知面板操作');
+  expect(x.requests()).toBe(0);
 });
 
 it('does not let the operator publishing endpoint bypass the posting switch', async () => {
@@ -378,9 +438,42 @@ it('distinguishes an already running sync from a completed empty scan', async ()
   expect(complete.operation.detail).toContain('新增0条');
 });
 
+it('does not let a pending QR poll overwrite a newer login or undo logout', async () => {
+  const { world, ctx, cfg } = setup();
+  cfg.browser.officialWindow = false;
+  const invoke = world.webUi().invoke!;
+  await invoke('settings', 'login', []);
+  let complete!: () => void;
+  const poll = new Promise<void>(resolve => { complete = resolve; });
+  vi.spyOn(world.bilibili, 'qrPoll').mockImplementation(async () => {
+    await poll;
+    return { status: 'success', cookie: 'SESSDATA=old; bili_jct=old; DedeUserID=43' };
+  });
+  const pending = invoke('settings', 'loginPoll', []);
+  await invoke('settings', 'logout', []);
+  complete();
+  expect(await pending).toEqual({status:'superseded'});
+  expect(ctx.secret('cookie')).toBe('');
+  cfg.browser.officialWindow = true;
+  await expect(invoke('settings', 'login', [])).rejects.toThrow('官网窗口');
+});
+
+it('limits ordinary Edge login to local settings and accepts no target or profile override', async () => {
+  const x = setup();
+  const open = vi.spyOn(x.world.browserSender, 'openOrdinaryEdge').mockResolvedValue({detail:'打开'});
+  const invoke = x.world.webUi().invoke!;
+  await expect(invoke('desk', 'bilibiliOrdinaryEdge', [])).rejects.toThrow('本地配置');
+  expect(open).not.toHaveBeenCalled();
+  await invoke('settings', 'bilibiliOrdinaryEdge', ['https://example.com/', 'other']);
+  expect(open).toHaveBeenCalledWith();
+});
+
 it('checks a top-level video editor from read history without requiring an old reply to exist', async () => {
   const x = setup();
-  new SocialStore(join(x.ctx.dataDir, 'socialmedia')).rememberVideo({
+  const store = new SocialStore(join(x.ctx.dataDir, 'socialmedia'));
+  store.reserve({ id: 'dy', platform: 'douyin', accountId: '42', text: '其他平台',
+    target: {oid:'12345', type:1, root:'0', parent:'0'} });
+  store.rememberVideo({
     aid: '99',
     id: 'av99',
     title: '视频',

@@ -245,10 +245,13 @@ export const SOCIALMEDIA_TOOL_DECLS: ReadonlyArray<Omit<ToolDef, 'handler'>> = [
   ),
   make(
     'socialmedia_inbox',
-    'Read saved notifications and send receipts after handoff or restart; optionally mark one notification handled without replying, or use action=verify with a send-record id to recheck public visibility without reposting. Lists are bounded short previews with continuation offsets; action=get plus one id retrieves the original comment or receipt. Defaults to pending notifications. Prioritize normal pending replies before idle roaming; use inboxId without roamId. Mark handled when intentionally skipping; action=defer retains a temporarily blocked reply for later, with minutes (default 30), so it does not stall other activities.',
+    'Pending inbox & receipts. list previews with offsets; get by id; verify a receipt without reposting. Reply via inboxId without roamId before roaming. handled skips one id, or pass reviewed for up to eight individually considered focus-comments on ONE work, each with its own reason. defer a temporary block (default 30 min).',
     ['read', 'write'],
     {
       action: { type: 'string', enum: ['list', 'get', 'handled', 'defer', 'verify'] },
+      reviewed: { type: 'array', maxItems: 8, minItems: 1, items: { type: 'object',
+        properties: { id: { type: 'string' }, reason: { type: 'string', maxLength: 120 } },
+        required: ['id', 'reason'], additionalProperties: false } },
       reason: {
         type: 'string',
         maxLength: 500,

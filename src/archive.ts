@@ -3,7 +3,7 @@ import { createRequire } from 'node:module';
 
 import { existsSync, lstatSync, statSync, realpathSync } from 'node:fs';
 import { dirname } from 'node:path';
-import type { SendRecord, CommentTarget } from './platform.ts';
+import type { SendRecord } from './platform.ts';
 const activePlatformFilter = 'platform IN (' + ROAMING_PLATFORMS.map(() => '?').join(', ') + ')';
 
 export class SendArchive {

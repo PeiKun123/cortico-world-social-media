@@ -47,7 +47,7 @@ it('requires explicit platform opt-in even when legacy public-post settings were
   }
 });
 it('keeps exact public samples while retiring all teacher actions even with stale settings', async () => {
-  const {cfg, ctx, invoke, tool, world, events} = setup();
+  const {cfg, ctx, tool, world, events} = setup();
   const store = new SocialStore(join(ctx.dataDir, 'socialmedia'));
   store.rememberVideo({ aid: '9', id: '9', title: '样片话题', url: 'https://www.bilibili.com/video/av9' });
   const target = { oid: '9', type: 1, root: '7', parent: '7' };

@@ -11,6 +11,7 @@ import {
   type Account,
   type CommentTarget,
   type InboxItem,
+  type SendRecord,
   type SocialPlatform,
 } from './platform.ts';
 import type { SocialMediaConfigSection } from './config.ts';
@@ -24,6 +25,7 @@ const EARLY_RECHECK = new Set([
 ]);
 
 interface PlatformState {
+  needsLogin?: boolean;
   id: string;
   account?: Account;
   error?: string;
@@ -100,17 +102,23 @@ export class SocialService {
     if (!this.cfg.platforms[id]?.enabled) throw new Error(`${id} 已关闭`);
     return p;
   }
+  get biliNeedsLogin() {
+    return !!this.states.get('bilibili')?.needsLogin;
+  }
   async connect(id: string, signal?: AbortSignal, confirm?: (signal?: AbortSignal) => Promise<Account>) {
     const p = this.platform(id);
     const state = this.states.get(id)!;
     try {
       state.account = await (confirm ? confirm(signal) : p.account(signal));
+      state.needsLogin = undefined;
+      if (id === 'bilibili') this.store.clearBiliLoginAlert();
       state.error = undefined;
       state.retryAtMs = undefined;
       for (const lane of ['reply', 'at']) this.store.feed(`${id}:${state.account.id}:${lane}`);
       return state.account;
     } catch (e) {
       state.account = undefined;
+      state.needsLogin = e instanceof PlatformError && e.kind === 'auth';
       state.error = e instanceof Error ? e.message : '连接失败';
       throw e;
     }
@@ -119,6 +127,7 @@ export class SocialService {
     const s = this.states.get(id);
     if (s) {
       s.account = undefined;
+      s.needsLogin = undefined;
       s.error = undefined;
       s.retryAtMs = undefined;
       s.lastPollAt = undefined;
@@ -220,6 +229,7 @@ export class SocialService {
         if (
           !this.cfg.platforms[id]?.enabled ||
           !this.cfg.platforms[id]?.monitor.enabled ||
+          (id === 'bilibili' && s.needsLogin && !force) ||
           (s.retryAtMs ?? 0) > Date.now()
         )
           continue;
@@ -274,12 +284,18 @@ export class SocialService {
               feed = this.store.feed(key);
             }
           } catch (e) {
+            if (id === 'bilibili' && s.account !== account) break;
             errors.push(`${lane}: ${e instanceof Error ? e.message : '同步失败'}`);
-            if (e instanceof PlatformError && e.kind === 'auth') s.account = undefined;
+            if (e instanceof PlatformError && e.kind === 'auth') {
+              s.account = undefined;
+              s.needsLogin = true;
+              if (id === 'bilibili') break;
+            }
             s.retryAtMs =
               Date.now() + (e instanceof PlatformError && e.kind === 'rate' ? 5 * 60000 : 60000);
           }
         }
+        if (id === 'bilibili' && s.account !== account && (s.account || !errors.length)) continue;
         s.error = errors.join('；') || undefined;
         s.lastPollAt = new Date().toISOString();
         if (!errors.length) s.retryAtMs = undefined;
@@ -301,11 +317,10 @@ export class SocialService {
     // Recover a known pending task, never a permission to post with an unverified account.
     const accounts = new Set(
       this.store
-        .inbox()
+        .pendingInbox()
         .filter(
           (row) =>
             row.platform === i.platform &&
-            row.status === 'pending' &&
             row.focusOwnerId &&
             this.focusFor(row.platform).binding(row.accountId)?.ownerId === row.focusOwnerId,
         )
@@ -317,6 +332,7 @@ export class SocialService {
     return (
       i.status === 'pending' &&
       this.adapters.has(i.platform) &&
+      !(i.platform === 'bilibili' && this.biliNeedsLogin) &&
       this.cfg.platforms[i.platform]?.enabled &&
       !this.adapters.get(i.platform)?.paused &&
       (i.platform === 'douyin' && i.douyinIntake
@@ -353,7 +369,8 @@ export class SocialService {
     );
   }
   private hasNotificationSend(i: InboxItem) {
-    return this.store.hasSend(i.platform, i.accountId, i.target.oid, i.target.parent);
+    return this.store.hasSend(i.platform, i.accountId, i.target.oid, i.target.parent) ||
+      Boolean(i.platform === 'bilibili' && this.store.hasBiliDraft(i.accountId, i.target));
   }
   private ownerMention(item: InboxItem) {
     return item.platform === 'bilibili' && item.notificationType === 'mention' && Boolean(item.authorId) &&
@@ -362,7 +379,7 @@ export class SocialService {
   hasPendingOwnerMention() {
     const bili = this.cfg.platforms.bilibili;
     return Boolean(bili?.enabled && bili.monitor.enabled && bili.posting.enabled && this.focus.settings.enabled &&
-      this.store.inbox().some(i => i.status === 'pending' && this.ownerMention(i) && this.notificationEnabled(i)));
+      this.store.pendingInbox().some(i => this.ownerMention(i) && this.notificationEnabled(i)));
   }
   private priorityReply(i: InboxItem) {
     return this.postingAllowsTarget(i.platform, i.target) &&
@@ -404,9 +421,26 @@ export class SocialService {
       ? last
       : undefined;
   }
+  skipReviewed(items: {id: string; reason: string}[]) {
+    if (!items.length || items.length > 8 || new Set(items.map(i => i.id)).size !== items.length)
+      throw Error('一次可处理 1 到 8 条不同的已读评论。');
+    const first = this.store.getInbox(items[0].id);
+    for (const {id, reason} of items) {
+      const row = this.store.getInbox(id);
+      if (!row || !reason.trim() || row.status !== 'pending' || !row.delivered ||
+          row.notificationType !== 'focus-comment' || row.accountId !== first?.accountId ||
+          row.platform !== first.platform || row.target.oid !== first.target.oid ||
+          row.ownerRetryAt || this.unsubmittedUIFailure(id) || this.hasNotificationSend(row))
+        throw Error('仅可合并同一作品已交付、尚未尝试回复的主人评论。已保留全部待办，请逐条核对。');
+    }
+    this.store.skipReviewed(items);
+    return { status: 'handled', skipped: items.length };
+  }
   handleInbox(id: string, reason?: string) {
     const item = this.store.getInbox(id);
     if (!item) throw Error('消息不存在');
+    if (item.platform === 'bilibili' && this.store.hasBiliDraft(item.accountId, item.target))
+      return { status: 'handled' as const, message: '此楼已有本地草稿，未发送，不再处理。' };
     if (!reason?.trim() && item.ownerRetryAt && !item.delivered && this.ownerPageFailure(item))
       return { status: 'pending' as const, message: '评论区尚未加载，已保留一次复看。' };
     if (this.unsubmittedUIFailure(id) && !reason?.trim()) {
@@ -462,7 +496,7 @@ export class SocialService {
   pendingReplies(priorityOnly = false) {
     if (this.storageLimit()) return [];
     return this.store
-      .inbox()
+      .pendingInbox()
       .filter(
         (i) =>
           this.notificationEnabled(i, true) &&
@@ -480,7 +514,7 @@ export class SocialService {
     try {
       const actionable = new Set(recoverPending ? this.pendingReplies().map((i) => i.id) : []);
       for (const queued of this.store
-        .inbox()
+        .pendingInbox()
         .filter(
           (i) =>
             this.notificationEnabled(i, recoverPending) &&
@@ -544,7 +578,7 @@ export class SocialService {
     if (h.bytes >= h.maxArchiveBytes)
       return '历史归档达到空间预算，请在配置中查看并调整；记录与防重凭据保留。';
     if (
-      this.store.outbox().filter((r) => r.status === 'unknown' || r.status === 'sending').length >=
+      this.store.unsettledSendCount() >=
       (this.cfg.media.maxRecentSends ?? 2000)
     )
       return '待核实发送过多，暂停新增发评；原记录保留，请先核实结果。';
@@ -623,15 +657,17 @@ export class SocialService {
     const limit = this.cfg.focus.maxDailyMentions ?? 3;
     return { used, limit, remaining: Math.max(0, limit - used) };
   }
+  private dayFormat?: Intl.DateTimeFormat;
   private day(iso: string) {
-    return new Intl.DateTimeFormat('en-CA', {
+    this.dayFormat ??= new Intl.DateTimeFormat('en-CA', {
       timeZone: this.timezone,
       year: 'numeric',
       month: '2-digit',
       day: '2-digit',
-    }).format(new Date(iso));
+    });
+    return this.dayFormat.format(new Date(iso));
   }
-  async verify(id: string, signal?: AbortSignal) {
+  async verify(id: string, signal?: AbortSignal, scheduled?: 'immediate' | 'followup' | 'late') {
     let record = this.store.getSend(id);
     if (!record) throw new Error('发送记录不存在。');
     const adapter = this.platform(record.platform);
@@ -644,6 +680,7 @@ export class SocialService {
         record.mention ? '@' + record.mention.name + ' ' + record.text : record.text,
         account.id,
         signal,
+        record.createdAt,
       );
       if (!receiptId) return record;
       record = this.store.updateSend(id, {
@@ -654,19 +691,35 @@ export class SocialService {
     }
     if (record.status !== 'sent' || !record.receiptId)
       throw new Error('仅可复查已有编号或待核对的发送记录。');
-    let visibility = record.visibility;
+    let visibility: SendRecord['visibility'];
     try {
       visibility = await adapter.checkVisibility?.(record.target, record.receiptId, signal);
     } catch {
       // This is a read failure, not a failure of the already acknowledged POST.
     }
-    // Keep an explicit platform self-only acknowledgement if a later read is inconclusive.
-    if (
-      (!visibility || visibility.status === 'unconfirmed') &&
-      record.visibility?.status === 'self-only'
-    )
-      visibility = record.visibility;
+    // A manual check and the poller may overlap. Never replace a newer verdict with a failed read.
+    const current = this.store.getSend(id)!;
+    const previous = current.visibility;
+    if (signal?.aborted || current.receiptId !== record.receiptId) return current;
+    if (previous && visibility && Date.parse(visibility.checkedAt) < Date.parse(previous.checkedAt))
+      return current;
+    // A complete guest read is independent of whether the sender can still see the reply.
+    // Record only this attempt's evidence, together with the verdict it belongs to.
+    const started = scheduled === 'late' ? record.visibilityLateCheckAt
+      : scheduled === 'followup' ? record.visibilityFollowupAt
+      : scheduled === 'immediate' ? record.acknowledgedAt : undefined;
+    const evidence = started && visibility?.guestCheck && Date.parse(visibility.checkedAt) >= Date.parse(started)
+      ? (scheduled === 'late' ? { visibilityLateResult: visibility.guestCheck }
+        : scheduled === 'followup' ? { visibilityFollowupResult: visibility.guestCheck }
+        : { visibilityImmediateResult: visibility.guestCheck })
+      : {};
+    if ((!visibility || visibility.status === 'unconfirmed') && previous &&
+        (previous.status === 'self-only' || !visibility ||
+          (previous.status === 'public' && visibility.guestCheck === 'inconclusive')))
+      return this.store.updateSend(id, { ...evidence, visibilityInconclusiveAt: new Date().toISOString() });
     return this.store.updateSend(id, {
+      ...evidence,
+      visibilityInconclusiveAt: undefined,
       visibility: visibility ?? {
         status: 'unconfirmed',
         checkedAt: new Date().toISOString(),
@@ -675,20 +728,81 @@ export class SocialService {
     });
   }
   async verifyRecent(signal?: AbortSignal) {
-    const account = this.states.get('bilibili')?.account;
-    if (!account || !this.cfg.platforms.bilibili.enabled || signal?.aborted) return;
+    const state = this.states.get('bilibili');
+    const account = state?.account;
+    if (!account || !this.cfg.platforms.bilibili.enabled || signal?.aborted ||
+        (state?.retryAtMs ?? 0) > Date.now()) return;
     const now = Date.now();
-    const record = this.store.outbox().find(r => {
-      const age = now - Date.parse(r.createdAt);
-      // One later check per accepted reply. Manual verification remains available.
-      return r.platform === 'bilibili' && r.accountId === account.id && r.status === 'sent' && r.receiptId &&
-        r.visibility?.status === 'unconfirmed' && age >= 5 * 60000 && age < 86400000 &&
-        !r.visibilityFollowupAt && now - Date.parse(r.visibility.checkedAt) >= 5 * 60000;
+    const recent = this.store.outbox().reverse().filter(r =>
+      r.platform === 'bilibili' && r.accountId === account.id && r.status === 'sent' &&
+      r.receiptId && now - Date.parse(r.createdAt) < 86400000);
+    const ageOf = (r: SendRecord) => now - Date.parse(r.acknowledgedAt ?? r.createdAt);
+    const recheck = async (r: SendRecord, late: boolean) => {
+      const at = new Date(now).toISOString();
+      // Claim before awaiting network I/O. Persist each guest result independently:
+      // a cancelled read must never inherit a previous public verdict.
+      this.store.updateSend(r.id, late
+        ? { visibilityLateCheckAt: at, visibilityLateResult: 'inconclusive' }
+        : { visibilityFollowupAt: at, visibilityFollowupResult: 'inconclusive' });
+      await this.verify(r.id, signal, late ? 'late' : 'followup').catch(() => {});
+    };
+    const record = recent.find(r => {
+      const age = ageOf(r);
+      // An immediate verdict can change. Recheck it once while fresh, never replay a POST.
+      if (r.visibilityFollowupAt || r.visibilityLateCheckAt || age < 5 * 60000) return false;
+      // After downtime, take one late sample. Never label it as a missed five-minute check.
+      if (r.acknowledgedAt && age >= 30 * 60000) return false;
+      if (!r.visibility) return true;
+      if (r.acknowledgedAt) {
+        // An early manual read must not turn the due five-minute poll into another early read.
+        // A later manual read still gets its normal interval before another request.
+        const last = Date.parse(r.visibility.checkedAt);
+        return last < Date.parse(r.acknowledgedAt) + 5 * 60000 || now - last >= 5 * 60000;
+      }
+      const checked = Date.parse(r.visibilityInitialCheckAt ?? r.visibility.checkedAt);
+      if (now - checked < 5 * 60000) return false;
+      return r.visibility.status === 'unconfirmed' ||
+        (age < 3600000 && checked - Date.parse(r.createdAt) < 5 * 60000);
     });
     if (record) {
-      this.store.updateSend(record.id, { visibilityFollowupAt: new Date(now).toISOString() });
-      await this.verify(record.id, signal).catch(() => {});
+      await recheck(record, false);
+      return;
     }
+    // Both public and self-only replies can be absent immediately after a
+    // successful POST. Use one normal poll for an early read, without moving
+    // the five-minute deadline, adding timers or replaying the submission.
+    const early = recent.find(r => {
+      if (ageOf(r) >= 5 * 60000 || r.visibilityInitialCheckAt || r.visibilityFollowupAt ||
+          r.visibility?.status !== 'unconfirmed' || r.visibility.guestCheck !== 'absent') return false;
+      const checked = Date.parse(r.visibility.checkedAt);
+      const initialDelay = checked - Date.parse(r.acknowledgedAt ?? r.createdAt);
+      return initialDelay >= 0 && initialDelay < 5 * 60000 &&
+        now - checked >= 20000 && now - checked < 5 * 60000;
+    });
+    if (early?.visibility) {
+      this.store.updateSend(early.id, { visibilityInitialCheckAt: early.visibility.checkedAt });
+      await this.verify(early.id, signal).catch(() => {});
+      return;
+    }
+    // Give delayed moderation a chance to settle. Only one late read per receipt,
+    // at most one per five minutes for the account, after fresh work.
+    if (recent.some(r => r.visibilityLateCheckAt && now - Date.parse(r.visibilityLateCheckAt) < 300000)) return;
+    const late = recent.find(r => {
+      if (r.visibilityLateCheckAt || ageOf(r) < 30 * 60000) return false;
+      // A visible reply may disappear. Include new video replies even after
+      // a positive five-minute result, without sweeping old public history.
+      if (r.acknowledgedAt && r.target.type === 1 && r.target.root !== '0') {
+        const last = r.visibilityFollowupAt ?? r.visibility?.checkedAt ?? r.acknowledgedAt;
+        return now - Date.parse(last) >= 5 * 60000;
+      }
+      const checked = Date.parse(r.visibility?.checkedAt ?? r.createdAt);
+      const followup = Date.parse(r.visibilityFollowupAt ?? r.createdAt);
+      // A cancelled or failed follow-up may leave the original on-submit verdict unchanged.
+      if (r.visibility?.status === 'public' && !r.visibilityInconclusiveAt && checked >= followup) return false;
+      return now - Math.max(checked, followup, Date.parse(r.visibilityInconclusiveAt ?? r.createdAt)) >= 20 * 60000;
+    });
+    if (!late) return;
+    await recheck(late, true);
   }
   async publish(input: PublishInput, signal?: AbortSignal) {
     const adapter = this.platform(input.platform);
@@ -899,6 +1013,8 @@ export class SocialService {
         submittedThisCall: false,
         notice: '此位置已有未核实发送，本次没有再次提交。',
       };
+    if (input.platform === 'bilibili' && this.store.hasBiliDraft(account.id, target))
+      throw new PublicReplySkipped('此楼已有本地草稿，未发送，不再自动补发。');
     const latest = records.at(-1);
     if (latest && Date.now() - Date.parse(latest.createdAt) < cfg.minIntervalSec * 1000) {
       if (source?.ownerAutoReply && input.inboxId)
@@ -942,30 +1058,67 @@ export class SocialService {
         : undefined,
     });
     let receipt: Awaited<ReturnType<SocialPlatform['send']>>;
+    let matchedAfterTimeout = false;
     try {
       const useOwnerRoute = input.platform === 'xiaohongshu' && workOwnerId && focusOwnerId === workOwnerId;
       receipt = useOwnerRoute
         ? await adapter.send(target, text, signal, account.id, mention, workOwnerId)
-        : await adapter.send(target, text, signal, account.id, mention);
+        : await adapter.send(target, text, signal, account.id, mention).catch(async error => {
+          // Keep the reservation while checking. No second send and no premature QQ alarm.
+          if (input.platform !== 'bilibili' || target.root === '0' || mention || signal?.aborted ||
+              !(error instanceof PlatformError) || error.kind !== 'network' || !adapter.findOwnComment) throw error;
+          const found = await adapter.findOwnComment(target, text, account.id, signal,
+            this.store.getSend(id)?.createdAt).catch(() => undefined);
+          if (!found) throw error;
+          matchedAfterTimeout = true;
+          return found;
+        });
     } catch (e) {
       const certain =
         e instanceof PlatformError && ['auth', 'rate', 'rejected', 'invalid'].includes(e.kind);
       const failure = this.store.updateSend(id, {
         status: certain ? 'rejected' : 'unknown',
+        ...(input.platform === 'bilibili' && certain
+          ? { rejectionCode: e.platformCode, rejectedAt: new Date().toISOString() } : {}),
+        ...(input.platform === 'bilibili' && e instanceof PlatformError && e.kind === 'auth'
+          ? { needsVerification: true } : {}),
         detail: e instanceof Error ? e.message : '结果无法确认，请核实评论区。',
       });
+      // A -351 refusal may be followed by a login failure. Check the account once, never repeat the POST.
+      const state = this.states.get('bilibili');
+      if (failure.rejectionCode === -351 && !signal?.aborted && state?.account === account) {
+        // Don't replace the bound account or drop a healthy session on a transient network error.
+        try { await adapter.account(signal); } catch (error) {
+          if (state.account === account && error instanceof PlatformError && error.kind === 'auth') {
+            state.account = undefined;
+            state.needsLogin = true;
+            state.error = error.message;
+          }
+        }
+      }
       if (source && !source.ownerRetryAt && input.platform === 'bilibili' && certain && this.ownerPageFailure(source)) {
         const due = new Date(Date.now() + 120000).toISOString();
         this.store.updateInbox(source.id, { delivered: false, retryAt: due, ownerRetryAt: due });
       }
       return failure;
     }
-    const ack = typeof receipt === 'string' ? { receiptId: receipt } : receipt;
+    const { replyCheck, edgeReview, ...ack } = typeof receipt === 'string' ? { receiptId: receipt } : receipt;
+    const route = input.platform === 'bilibili' && edgeReview && ack.transport === 'browser'
+      ? `Edge ${edgeReview.isolated ? 'B站专用目录' : '原目录'} · ${edgeReview.entry} 入口 · 开页前核对${edgeReview.empty ? '空楼' : '原楼'}，预览后复核。`
+      : '';
     // Save the POST acknowledgement before any follow-up read. A failed read must never cause a resend.
+    const videoReply = input.platform === 'bilibili' && target.type === 1 && target.root !== '0';
     this.store.updateSend(id, {
       status: 'sent',
       ...ack,
-      detail: '平台返回评论编号；请以 visibility 的核验结果判断是否公开。',
+      ...(videoReply
+        ? { acknowledgedAt: new Date().toISOString(), visibilityImmediateResult: 'inconclusive' as const }
+        : {}),
+      detail: route + (matchedAfterTimeout ? '发布回执中断，已在原楼层核对到本次唯一同文回复，未重发。公开状态另行核验。'
+        : replyCheck === 'matched' ? 'B站回执与提交的账号、楼层和正文一致。公开状态以访客核验为准。'
+        : replyCheck === 'different-text' ? 'B站回执中的正文与提交内容有差异。请查看原楼，不要重发。'
+        : replyCheck === 'incomplete' ? 'B站已返回编号，回执信息不足以核对全部内容。公开状态以访客核验为准。'
+        : '平台已返回评论编号，公开状态以访客核验为准。'),
       ...(input.platform === 'bilibili' && ack.platformState === 17
         ? {
             visibility: {
@@ -979,7 +1132,7 @@ export class SocialService {
     });
     if (input.inboxId) this.store.updateInbox(input.inboxId, { status: 'handled' });
     try {
-      return await this.verify(id, signal);
+      return await this.verify(id, signal, videoReply ? 'immediate' : undefined);
     } catch {
       // A logout or platform switch during verification must still return the saved POST receipt.
       return this.store.getSend(id)!;

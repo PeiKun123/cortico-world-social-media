@@ -34,7 +34,7 @@ import type { WorldContext } from 'cortico/world.ts';
 import { nowIso } from 'cortico/core/util.ts';
 import { PUBLIC_POST_TRIAL_ENABLED, ROAMING_PLATFORMS, SOCIALMEDIA_SECRET, corpusWeight, douyinOwnerChatInterval, roamingConfig, withinActiveHours, type SocialMediaConfigSection } from './config.ts';
 import { BilibiliPlatform, cleanCookie, numericId, videoId } from './platforms/bilibili.ts';
-import { BilibiliBrowserSender } from './platforms/bilibili-browser.ts';
+import { BilibiliBrowserSender, defaultBilibiliWindow, legacyBilibiliExecutable } from './platforms/bilibili-browser.ts';
 import { SocialService, type PublishInput } from './service.ts';
 import { SocialStore } from './store.ts';
 import { SOCIALMEDIA_TOOL_DECLS } from './tools.ts';
@@ -42,12 +42,6 @@ import { composeStoryboard, fitCommentPhotos, sampleTimes, sampleVideo, serializ
 import { MAX_GALLERY_IMAGES, MAX_STORYBOARD_CELLS, MAX_VIDEO_FRAMES } from './resource-policy.ts';
 import { commentImageMime, VisualBudgetError } from './resources.ts';
 
-const TRAINING_TICK_MS = 5000;
-const TRAINING_CHAT_QUIET_MS = 20000;
-const TRAINING_ROUND_GAP_MS = 30000;
-const TRAINING_MAX_REPLIES = 4;
-const TRAINING_DECISION_MS = 60000;
-const PRACTICE_OFFER_MS = 10 * 60_000;
 const ENV = fileURLToPath(new URL('./ENV_PROMPT.md', import.meta.url));
 function page(input: unknown, max = 500) {
   const n = input === undefined ? 1 : Number(input);
@@ -103,6 +97,27 @@ export class SocialMediaWorld implements World {
   }
   // Compatibility with hosts that still ask for the retired private chat cue.
   chatExpressionCue(_message: string) { return null; }
+  // Local bot integration only. No tool, page content or account data crosses this boundary.
+  hasDouyinVerificationNotice(): boolean {
+    return !!this.host && !this.controller.signal.aborted && this.ctx.cfg.enabled &&
+      !!this.ctx.cfg.platforms.douyin?.enabled && this.douyin.claimVerificationNotice(true);
+  }
+  claimDouyinVerificationNotice(): boolean {
+    return !!this.host && !this.controller.signal.aborted && this.ctx.cfg.enabled &&
+      !!this.ctx.cfg.platforms.douyin?.enabled && this.douyin.claimVerificationNotice();
+  }
+  claimBilibiliOwnerNotice() {
+    if (!this.host || this.controller.signal.aborted || !this.ctx.cfg.enabled ||
+        !this.ctx.cfg.platforms.bilibili?.enabled || !this.instance) return;
+    const state = this.instance.connectionStatus().find(p => p.id === 'bilibili');
+    if (state?.needsLogin && this.ctx.secret(SOCIALMEDIA_SECRET))
+      return this.instance.store.claimBiliNotice('login', true);
+    if (state?.account && state.posting)
+      return this.instance.store.claimBiliNotice(state.account.id);
+  }
+  finishBilibiliOwnerNotice(id: string, status: 'sent' | 'failed' | 'unknown') {
+    this.instance?.store.finishBiliNotice(id, status);
+  }
   private readonly browserCacheMB = () => this.ctx.cfg.media.browserCacheMB ?? RESOURCE_DEFAULTS.browserCacheMB;
   private groupInstance?: GroupChats;
   private groupTimer?: ReturnType<typeof setTimeout>;
@@ -245,6 +260,11 @@ export class SocialMediaWorld implements World {
     ));
   }
   private login?: { key: string; expiresAt: number };
+  private loginGeneration = 0;
+  private cancelQrLogin() {
+    this.login = undefined;
+    this.loginGeneration++;
+  }
   private lastError?: string;
   private phase = 'idle';
   private idleSince = Date.now();
@@ -281,14 +301,31 @@ export class SocialMediaWorld implements World {
       () => Boolean(ctx.cfg.enabled && ctx.cfg.platforms.douyin?.enabled && ctx.cfg.douyinIntake?.ownerChat &&
         ctx.cfg.douyinIntake.ownerChatMode === 'fast' && this.socialTimeOpen()),
     );
+    this.douyin.onOwnerChange = () => {
+      if (!this.ownerChatTick && this.ctx.cfg.douyinIntake?.ownerChatMode === 'fast') {
+        const since = Date.now() - (this.ownerChatActivity.checkedAt ?? 0);
+        this.scheduleDouyinOwnerChat(Math.max(450, 3000 - since));
+      }
+    };
+    const profile = join(ctx.dataDir, 'socialmedia', 'browser-profile');
+    // Resolve only the live default, after the host merges the deployment's saved choices.
+    // Don't write a migration or copy login data between profiles.
+    ctx.cfg.browser.officialWindow ??= defaultBilibiliWindow(
+      profile, ctx.cfg.browser.executableFile, Boolean(ctx.secret(SOCIALMEDIA_SECRET)),
+    );
+    const legacyExecutable = !ctx.cfg.browser.officialWindow && !ctx.cfg.browser.executableFile
+      ? legacyBilibiliExecutable(profile) : undefined;
     this.browserSender = new BilibiliBrowserSender(
-      join(ctx.dataDir, 'socialmedia', 'browser-profile'),
+      profile,
       () => ctx.secret(SOCIALMEDIA_SECRET),
       (cookie) => ctx.storeSecret(SOCIALMEDIA_SECRET, cookie),
-      () => ctx.cfg.browser?.executableFile ?? '',
-      () => ctx.cfg.platforms.bilibili.enabled && ctx.cfg.platforms.bilibili.posting.enabled,
+      () => ctx.cfg.browser.executableFile || (!ctx.cfg.browser.officialWindow && legacyExecutable) || '',
+      () => ctx.cfg.enabled && ctx.cfg.platforms.bilibili.enabled && ctx.cfg.platforms.bilibili.posting.enabled,
       () => ctx.cfg.browser?.background ?? true,
       this.browserCacheMB,
+      () => ctx.cfg.browser?.officialWindow === true,
+      aid => this.service.store.videos().find(v =>
+        v.aid === aid && /^https:\/\/www\.bilibili\.com\/video\//.test(v.url))?.id,
     );
     this.bilibili = new BilibiliPlatform(
       () => ctx.secret(SOCIALMEDIA_SECRET),
@@ -695,7 +732,7 @@ export class SocialMediaWorld implements World {
         this.instance
           ? {
               ...this.instance.status(),
-              pending: this.instance.store.inbox().filter(item => item.status === 'pending' && this.ctx.cfg.platforms[item.platform]?.enabled).length,
+              pending: this.instance.store.pendingInbox().filter(item => this.ctx.cfg.platforms[item.platform]?.enabled).length,
               bilibiliExtras: {
                 dynamics: !!this.ctx.cfg.platforms.bilibili.dynamics?.enabled,
                 dynamicPublishing: !!this.ctx.cfg.platforms.bilibili.dynamics?.allowPublishing,
@@ -1024,6 +1061,13 @@ export class SocialMediaWorld implements World {
         return { text: service.deferInbox(text(args.id, 400), minutes) };
       }
       if (args.action === 'handled') {
+        if (args.reviewed !== undefined) {
+          if (args.id !== undefined || !Array.isArray(args.reviewed) || args.reviewed.length > 8)
+            throw Error('单条用 id，多条用 reviewed，每条分别给出 id 和跳过理由。');
+          return { text: JSON.stringify(service.skipReviewed(args.reviewed.map(item => ({
+            id: text(item?.id, 400), reason: text(item?.reason, 120),
+          })))) };
+        }
         return {
           text: JSON.stringify(
             service.handleInbox(
@@ -1591,7 +1635,7 @@ export class SocialMediaWorld implements World {
     await this.ownerChatTick;
     await this.groupTick;
     this.host = undefined;
-    this.login = undefined;
+    this.cancelQrLogin();
   }
   onRunPhase(phase: RunPhase) {
     if (phase.state === 'idle' && this.phase !== 'idle') this.idleSince = Date.now();
@@ -1605,6 +1649,7 @@ export class SocialMediaWorld implements World {
       !this.socialTimeOpen() ||
       !this.dynamicPublishAllowed() ||
       !d?.autonomousEnabled ||
+      this.service.biliNeedsLogin ||
       this.phase !== 'idle' ||
       Date.now() < this.dynamicRetryAt ||
       !this.ctx.secret(SOCIALMEDIA_SECRET)
@@ -1676,7 +1721,7 @@ export class SocialMediaWorld implements World {
       ([id, { limits: c }]) =>
         c.enabled &&
         !waitingForReply.has(id) &&
-        (id !== 'bilibili' || this.ctx.secret(SOCIALMEDIA_SECRET)) &&
+        (id !== 'bilibili' || (!this.service.biliNeedsLogin && this.ctx.secret(SOCIALMEDIA_SECRET))) &&
         (id !== 'douyin' || !this.douyin.paused) &&
         (!isPublicPostPlatform(id) || (!this.publicAdapters[id].paused && this.service.connectionStatus().some(state => state.id === id &&
           state.account?.id === this.ctx.cfg.publicAccounts?.[id] && state.account))) &&
@@ -1796,7 +1841,7 @@ export class SocialMediaWorld implements World {
       (platform === 'douyin' && this.douyin.paused) ||
       (this.phase !== 'idle' && !(priority && this.phase !== 'tools' && this.backgroundActivity())) ||
       Date.now() < (this.focusRetryAt.get(platform) ?? 0) ||
-      (platform === 'bilibili' && !this.ctx.secret(SOCIALMEDIA_SECRET))) return;
+      (platform === 'bilibili' && (this.service.biliNeedsLogin || !this.ctx.secret(SOCIALMEDIA_SECRET)))) return;
     try {
       const account = connected ?? await this.service.connect(platform, signal);
       if (isPublicPostPlatform(platform) && account.id !== this.ctx.cfg.publicAccounts?.[platform]) {
@@ -2072,7 +2117,8 @@ export class SocialMediaWorld implements World {
     if (
       this.ctx.secret(SOCIALMEDIA_SECRET) &&
       this.ctx.cfg.platforms.bilibili.enabled &&
-      (this.service.status().platforms.find((p) => p.id === 'bilibili')?.retryAtMs ?? 0) <=
+      !this.service.biliNeedsLogin &&
+      (this.service.connectionStatus().find((p) => p.id === 'bilibili')?.retryAtMs ?? 0) <=
         Date.now()
     )
       await this.conversation.enrichNext(
@@ -2095,12 +2141,23 @@ export class SocialMediaWorld implements World {
     this.lastError = undefined;
     return polled;
   }
+  private browserActivity(sample = false) {
+    const id = this.service.connectionStatus().find(p => p.id === 'bilibili')?.account?.id;
+    return {
+      bilibili: this.browserSender.activity(sample),
+      douyin: this.douyin.activity(sample),
+      ...(id ? this.service.store.visibilityHealth(id) : { streak: 0, pauseUntil: 0 }),
+      biliDrafts: id ? this.service.store.biliDrafts(id) : [],
+      phase: this.phase,
+    };
+  }
   private snapshot(compact = false, revision?: unknown, settings = false, lazy = false) {
     const service = this.service, store = service.store;
     const { pending, unknown, sent, unconfirmed } = store.interactionCounts();
     const status = compact ? { platforms: service.connectionStatus(), pending, unknown } : service.status();
     const account = (platform: string) => status.platforms.find(p => p.id === platform)?.account?.id ?? '';
     const history = store.historyStatus();
+    const focus = service.focus.status(account('bilibili'));
     const recordsRevision = settings
       ? JSON.stringify([store.recordsRevision, status.platforms.map(p => [p.id, p.account?.id])])
       : store.recordsRevision;
@@ -2115,10 +2172,10 @@ export class SocialMediaWorld implements World {
       dynamics: this.dynamicStatus(account('bilibili')),
       groupChat: { ...this.groups.status(), error: this.groupError },
       resources: { ...this.resources.status(), history },
-      focus: service.focus.status(account('bilibili')),
+      focus,
       focusPlatforms: Object.fromEntries(
         ROAMING_PLATFORMS.map(platform =>
-          [platform, service.focusFor(platform).status(account(platform))],
+          [platform, platform === 'bilibili' ? focus : service.focusFor(platform).status(account(platform))],
         ),
       ),
       stats: { sent: sent + history.sent, unconfirmed },
@@ -2127,6 +2184,7 @@ export class SocialMediaWorld implements World {
         transport: this.ctx.cfg.platforms.bilibili.posting.transport ?? 'browser',
         browser: this.browserSender.status(),
       },
+      activity: this.browserActivity(),
       douyin: this.douyin.status(),
       douyinIntake: { ...this.douyinIntakeState },
       douyinOwnerChat: {
@@ -2209,8 +2267,17 @@ export class SocialMediaWorld implements World {
           const hideCompatibilityWindow =
             this.ctx.cfg.douyinBrowser?.hideCompatibilityWindow ?? false;
           const patch = settingsPatch(args[0]);
+          const changeBrowser = patch.browser && Object.entries(patch.browser).some(([key, value]) =>
+            value !== this.ctx.cfg.browser[key as keyof typeof patch.browser]);
+          const biliWindow = this.browserSender.status();
+          if (changeBrowser && (biliWindow.busy || biliWindow.loginOpen))
+            throw Error('B站窗口正在使用。请先完成或关闭窗口，再切换发评浏览器。');
           const ownerChatWasEnabled = this.ctx.cfg.douyinIntake?.ownerChat === true;
           this.ctx.persist(patch);
+          if (changeBrowser || patch.enabled === false || patch.platforms?.bilibili?.enabled === false) {
+            this.cancelQrLogin();
+            await this.browserSender.invalidate();
+          }
           if (patch.douyinIntake) {
             this.nextDouyinIntakeAt = 0;
             const ownerChatEnabled = this.ctx.cfg.douyinIntake?.ownerChat === true;
@@ -2323,15 +2390,19 @@ export class SocialMediaWorld implements World {
           const prep = this.service.store.getSend(String(args[0]))?.preparation;
           return prep ? {purpose:prep.purpose, reason:prep.judgment?.reason, advice:prep.advice, observation:prep.video?.observation} : null;
         }
+        if (method === 'activity' && panel === 'desk') return this.browserActivity(true);
         if (method === 'status') return this.snapshot(args[0] === 'compact', args[1], panel === 'settings', args[0] === 'compact' && args[2] === 'lazy');
-        if (['bilibiliLogin', 'bilibiliFinishLogin', 'bilibiliClose'].includes(method)) {
+        if (['bilibiliLogin', 'bilibiliOrdinaryEdge', 'bilibiliFinishLogin', 'bilibiliClose'].includes(method)) {
           if (panel !== 'settings') throw Error('请在本地配置页操作B站网页登录。');
           if (method === 'bilibiliClose') return this.browserSender.closeLogin();
           if (!this.ctx.cfg.platforms.bilibili.enabled) throw Error('请先启用B站。');
+          this.cancelQrLogin();
+          if (method === 'bilibiliOrdinaryEdge') return this.browserSender.openOrdinaryEdge();
           if (method === 'bilibiliLogin') return this.browserSender.openLogin();
-          const result = await this.browserSender.finishLogin();
+          const result = await this.browserSender.finishLogin(typeof args[0] === 'string' ? args[0] : undefined);
           this.service.disconnect('bilibili');
           await this.service.connect('bilibili', this.controller.signal);
+          this.focusRetryAt.delete('bilibili');
           this.lastError = undefined;
           return result;
         }
@@ -2496,15 +2567,6 @@ export class SocialMediaWorld implements World {
             .poll(adapter, account, this.controller.signal, true);
           return this.snapshot();
         }
-        if (method === 'commentOperation') {
-          if (panel !== 'settings' || !['prepare', 'publish', 'comments'].includes(String(args[0])))
-            throw Error('仅支持本地配置页的评论准备、读取与发布。');
-          return this.run(
-            'socialmedia_' + args[0],
-            (args[1] ?? {}) as Record<string, unknown>,
-            this.controller.signal,
-          );
-        }
         if (method === 'publish') {
           const input = args[0];
           if (!input || typeof input !== 'object' || Array.isArray(input))
@@ -2537,7 +2599,7 @@ export class SocialMediaWorld implements World {
             .outbox()
             .slice()
             .reverse()
-            .find((r) => r.target.type === 1)?.target;
+            .find((r) => (r.platform ?? 'bilibili') === 'bilibili' && r.target.type === 1)?.target;
           const video = this.service.store
             .videos()
             .filter((v) => /^https:\/\/www\.bilibili\.com\//.test(v.url))
@@ -2598,11 +2660,17 @@ export class SocialMediaWorld implements World {
         }
         if (method === 'login') {
           this.service.platform('bilibili');
+          if (this.ctx.cfg.browser?.officialWindow || this.browserSender.status().loginOpen)
+            throw Error('请在B站官网窗口完成登录，避免覆盖专用窗口的会话。');
+          this.cancelQrLogin();
+          const generation = this.loginGeneration;
           const qr = await this.bilibili.qrGenerate(this.controller.signal);
+          const image = await QRCode.toDataURL(qr.url, { width: 220, margin: 2 });
+          if (generation !== this.loginGeneration) throw Error('登录方式已更改，请使用最新入口。');
           this.login = { key: qr.key, expiresAt: Date.now() + 180000 };
           return {
             url: qr.url,
-            image: await QRCode.toDataURL(qr.url, { width: 220, margin: 2 }),
+            image,
             expiresAt: this.login.expiresAt,
           };
         }
@@ -2610,24 +2678,29 @@ export class SocialMediaWorld implements World {
           if (!this.login || this.login.expiresAt < Date.now()) return { status: 'expired' };
           const login = this.login;
           const result = await this.bilibili.qrPoll(login.key, this.controller.signal);
-          if (this.login !== login) return { status: 'superseded' };
+          if (this.login !== login || this.ctx.cfg.browser?.officialWindow ||
+              this.browserSender.status().loginOpen) return { status: 'superseded' };
           if (result.status === 'success' && result.cookie) {
             this.ctx.storeSecret(SOCIALMEDIA_SECRET, result.cookie);
-            this.login = undefined;
+            this.cancelQrLogin();
             this.service.disconnect('bilibili');
+            await this.browserSender.invalidate();
             await this.service.connect('bilibili', this.controller.signal);
           }
           return { status: result.status };
         }
         if (method === 'cookie') {
           this.ctx.storeSecret(SOCIALMEDIA_SECRET, cleanCookie(text(args[0], 12000)));
+          this.cancelQrLogin();
           this.service.disconnect('bilibili');
+          await this.browserSender.invalidate();
           return this.service.connect('bilibili', this.controller.signal);
         }
         if (method === 'logout') {
           this.ctx.storeSecret(SOCIALMEDIA_SECRET, '');
           this.service.disconnect('bilibili');
-          this.login = undefined;
+          this.cancelQrLogin();
+          await this.browserSender.invalidate();
           return { ok: true };
         }
         if (method === 'verify')

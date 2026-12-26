@@ -1,10 +1,11 @@
+import { BrowserMeter, BrowserQueue } from '../browser-activity.ts';
 import { hideOwnedBrowserWindows } from './windows-browser.ts';
 import { douyinPageWaitMs, douyinOperationBudgetMs } from '../config.ts';
 import { readDouyinMentionNotices, readDouyinSharedCards, readDouyinOwnerMessages, replyDouyinOwner, type DouyinMention } from './douyin-incoming.ts';
 import { readDouyinGroup, sendDouyinGroup, type GroupBinding } from './douyin-chat.ts';
 import { browserCacheArgs, clearNetworkCache, officialCommentImage, readCommentImages } from '../resources.ts';
 import { MAX_VIDEO_FRAMES } from '../resource-policy.ts';
-import { parseFocusAccount } from '../focus.ts';
+import { OwnerListTimeout, parseFocusAccount } from '../focus.ts';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import {
@@ -178,7 +179,7 @@ interface Capture {
   galleryUrls: Map<string, Array<string | null>>;
   commentPictures: Map<string, string[]>;
   rows: PublicComment[];
-  pages: Array<{ oid: string; cursor: string; next: string; more: boolean; root: string }>;
+  pages: Array<{ oid: string; cursor: string; next: string; more: boolean; root: string; empty?: boolean }>;
   self?: Account;
   pending: Set<Promise<void>>;
 }
@@ -191,6 +192,7 @@ export interface DouyinVerification {
 export interface DouyinVerificationCheckpoint {
   url: string;
   verification: DouyinVerification;
+  ownerNoticeClaimedAt?: string;
 }
 export interface DouyinFailure {
   at: string;
@@ -239,7 +241,56 @@ export class DouyinPlatform implements SocialPlatform {
   private ownerEmojiCatalog?: { account: string; at: number; names: string[] };
   private groupIdentityCache?: { context: BrowserContext; account: Account; at: number };
   private idleTimer?: ReturnType<typeof setTimeout>;
-  private queue: Promise<unknown> = Promise.resolve();
+  private queue = new BrowserQueue();
+  private meter = new BrowserMeter();
+  private chatMeter = new BrowserMeter();
+  private chatStage = '';
+  private mainPage?: Page;
+  private launching?: Promise<BrowserContext>;
+  private visitors = 0;
+  private pageAt = new WeakMap<Page, number>();
+  private closing?: Promise<void>;
+  private watchId = 0;
+  onOwnerChange?: () => void;
+
+  activity(sample = false) {
+    const mode = this.keepOwnerChatWarm() ? '快速私信' : this.releaseAfterTask() ? '节能' : '均衡';
+    const info = this.meter.snapshot(this.context, this.operationStage, this.queue.labels(), mode, sample);
+    const chat = this.chatMeter.snapshot(undefined, this.chatStage);
+    if (info.active) info.concurrent = chat.active;
+    else info.active = chat.active;
+    info.recent = [...info.recent, ...chat.recent].sort((a,b) =>
+      (b.at + b.startup + b.navigation + b.work) - (a.at + a.startup + a.navigation + a.work)).slice(0, 8);
+    return info;
+  }
+
+  // A DOM change only wakes the regular bound-owner check. No page payload crosses this boundary.
+  private watchOwner(page: Page) {
+    const token = ++this.watchId;
+    if (!this.keepOwnerChatWarm() || !this.onOwnerChange) return;
+    void page.evaluate(() => new Promise<boolean>((resolve) => {
+      const selector = '[class*="messageMessageBoxmessageBox"]';
+      const last = document.querySelectorAll(selector);
+      const node = last[last.length - 1];
+      if (!node?.parentElement) return resolve(false);
+      const observer = new MutationObserver(() => {
+        const rows = document.querySelectorAll(selector);
+        if (rows.length && rows[rows.length - 1] !== node) {
+          observer.disconnect();
+          clearTimeout(timeout);
+          resolve(true);
+        }
+      });
+      const timeout = setTimeout(() => {
+        observer.disconnect();
+        resolve(false);
+      }, 14000);
+      observer.observe(node.parentElement.parentElement ?? node.parentElement, { childList: true, subtree: true });
+    })).then(changed => {
+      if (changed && token === this.watchId && this.chatPage === page && !this.stopped && this.keepOwnerChatWarm())
+        this.onOwnerChange?.();
+    }).catch(() => {});
+  }
   private allowedRequest?: import('playwright-core').Request;
   private loginOpen = false;
   private loginPage?: Page;
@@ -262,7 +313,7 @@ export class DouyinPlatform implements SocialPlatform {
     private enabled: () => boolean,
     private posting: () => boolean,
     private cacheMB: () => number = () => 128,
-    private groupListening: () => boolean = () => false,
+    _groupListening: () => boolean = () => false,
     private releaseAfterTask: () => boolean = () => true,
     private compatibilityWindow: () => boolean = () => false,
     private pageWaitSeconds: () => number = () => 45,
@@ -288,7 +339,7 @@ export class DouyinPlatform implements SocialPlatform {
             ? 'active'
             : 'idle',
       runtimeNote:
-        '后台任务默认结束即退出浏览器，登录资料保留；群聊按间隔重新启动读取。可关闭立即释放以保留连接。登录窗口仅由配置页主动打开。running=false不是启动失败。',
+        '节能模式用完退出，均衡模式空闲 90 秒退出。快速私信复用消息页。退出后保留登录资料。',
       loginOpen: this.loginOpen,
       loginNavigationFailed: this.loginOpen && this.loginNavigationFailed,
       windowHiding: {
@@ -324,6 +375,15 @@ export class DouyinPlatform implements SocialPlatform {
   }
   get paused() {
     return this.verification?.paused ? '抖音官网等待人工验证。' : undefined;
+  }
+  // Reserve before sending. A restart during an uncertain QQ delivery must not replay it.
+  claimVerificationNotice(preview = false): boolean {
+    if (this.stopped || this.loginOpen || !this.verification?.paused || !this.verificationCheckpoint) return false;
+    const saved = this.verificationCheckpoint.load();
+    if (!saved?.verification.paused || saved.ownerNoticeClaimedAt || saved.verification.at !== this.verification.at)
+      return false;
+    if (!preview) this.verificationCheckpoint.save({ ...saved, ownerNoticeClaimedAt: new Date().toISOString() });
+    return true;
   }
   // Only explicit local checks or a changed browser mode resume after a challenge.
   resumeVerificationChecks() {
@@ -363,9 +423,7 @@ export class DouyinPlatform implements SocialPlatform {
     this.verificationReturnUrl = this.verificationUrl(saved.url);
   }
   private serial<T>(action: () => Promise<T>): Promise<T> {
-    const result = this.queue.then(action, action);
-    this.queue = result.catch(() => {});
-    return result;
+    return this.queue.enqueue('窗口管理', 5, action);
   }
   private async hideCompatibleContext(context: BrowserContext): Promise<void> {
     if (
@@ -405,6 +463,7 @@ export class DouyinPlatform implements SocialPlatform {
   }
   private async launch(visible = false) {
     if (this.stopped || !this.enabled()) throw new PlatformError('抖音已关闭。', 'rejected');
+    if (this.closing) await this.closing;
     if (this.context) return this.context;
     const executablePath = edgeExecutable(this.executable());
     if (!executablePath)
@@ -442,6 +501,7 @@ export class DouyinPlatform implements SocialPlatform {
     context.once('close', () => {
       if (this.context === context) {
         this.context = undefined;
+        this.mainPage = undefined;
         this.chatPage = undefined;
         this.feedUrl = undefined;
         this.groupIdentityCache = undefined;
@@ -464,6 +524,8 @@ export class DouyinPlatform implements SocialPlatform {
         this.clearCachePending = false;
       } catch {}
     }
+    // Cache initialization may create the first blank tab in a new context.
+    this.mainPage = context.pages()[0];
     return context;
   }
   private async guardCommentPage(page: Page) {
@@ -504,8 +566,9 @@ export class DouyinPlatform implements SocialPlatform {
   }
   private async consume(response: BrowserResponse, url: URL, data: Capture) {
     if (!response.ok() || Number(response.headers()['content-length'] || 0) > 3_000_000) return;
+    const navigation = data.pending;
     const raw = await response.text();
-    if (raw.length > 3_000_000) return;
+    if (navigation !== data.pending || raw.length > 3_000_000) return;
     const json = parseDouyinResponse(raw);
     if (json.status_code !== undefined && Number(json.status_code) !== 0) return;
     if (url.pathname.includes('/search/') && Array.isArray(json.user_list)) {
@@ -593,6 +656,8 @@ export class DouyinPlatform implements SocialPlatform {
       next: String(json.cursor ?? ''),
       more: Boolean(Number(json.has_more)),
       root: root || '0',
+      empty: Number(json.status_code) === 0 && Number(json.has_more) === 0 &&
+        Number(json.total ?? 0) === 0 && Array.isArray(json.comments) && json.comments.length === 0,
     });
   }
   private async checkPageBlock(page: Page) {
@@ -606,7 +671,11 @@ export class DouyinPlatform implements SocialPlatform {
         browserMode: this.status().browserMode as DouyinVerification['browserMode'],
       };
       this.verificationReturnUrl = this.verificationUrl(this.requestedPages.get(page));
-      this.verificationCheckpoint?.save({ verification: this.verification, url: this.verificationReturnUrl });
+      const claimed = this.verificationCheckpoint?.load()?.ownerNoticeClaimedAt;
+      this.verificationCheckpoint?.save({
+        verification: this.verification, url: this.verificationReturnUrl,
+        ...(claimed ? { ownerNoticeClaimedAt: claimed } : {}),
+      });
       throw new PlatformError(
         '抖音页面要求人工验证，同类自动访问已暂停；这不代表账号掉线。请在小鲸鱼爱冲浪“配置 → 抖音”点击“处理人工验证”，完成官网提示后点击“完成登录并检查后台”。若可见窗口没有验证而后台仍被拦，可在连接选项主动选择兼容窗口模式，再检查推荐流；登录成功不能保证后台可用，不要反复重试或承诺已经恢复。',
         'auth',
@@ -622,8 +691,9 @@ export class DouyinPlatform implements SocialPlatform {
     const until = Date.now() + ms;
     while (!(await ready()) && Date.now() < until && !page.isClosed()) {
       await this.checkPageBlock(page);
-      await page.waitForTimeout(150);
-      await Promise.allSettled([...data.pending]);
+      // A feed or recommendation response may still be streaming long after
+      // the requested work is ready. Never wait for all unrelated bodies.
+      await Promise.race([page.waitForTimeout(150), ...data.pending]);
     }
   }
   private async dismiss(page: Page) {
@@ -635,6 +705,7 @@ export class DouyinPlatform implements SocialPlatform {
       await tip.click({ timeout: 1500 }).catch(() => {});
   }
   private async visit<T>(
+    label: string, rank: number,
     url: string,
     action: (page: Page, data: Capture) => Promise<T>,
     signal?: AbortSignal,
@@ -642,16 +713,35 @@ export class DouyinPlatform implements SocialPlatform {
     budgetMs = douyinOperationBudgetMs(this.pageWaitSeconds()),
     kind: 'main' | 'chat' | 'send' = 'main',
   ): Promise<T> {
-    return this.serial(async () => {
+    const queuedAt = Date.now();
+    const cancelled = () => {
+      const reason = signal?.reason?.name === 'TimeoutError'
+        ? '本次任务达到上游等待上限，已停止。'
+        : '本次任务被上游取消；这不是网页加载等待时间到期。';
+      this.lastFailure = { at: new Date().toISOString(), stage: '排队', reason,
+        elapsedMs: Date.now() - queuedAt, waitSeconds: this.timeoutMs() / 1000 };
+      return new PlatformError(reason, 'network');
+    };
+    return this.queue.enqueue(label, rank, async (wait) => {
       const started = Date.now();
+      this.visitors++;
+      const chat = kind === 'chat', meter = chat ? this.chatMeter : this.meter;
+      const stage = (name: string) => {
+        if (chat) this.chatStage = name;
+        else this.operationStage = name;
+      };
+      meter.start(label, wait, !!this.context && !this.closing && !this.launching);
+      let success = false;
+      if (kind === 'chat') this.watchId++;
       const budget = AbortSignal.timeout(budgetMs),
         combined = signal ? AbortSignal.any([signal, budget]) : budget;
       let ctx: BrowserContext | undefined, p: Page | undefined;
       const abort = () => {
-        void ctx?.close().catch(() => {});
+        // Cancel only the current tab. A conversation may still be using this context.
+        void p?.close().catch(() => {});
       };
       combined.addEventListener('abort', abort, { once: true });
-      this.operationStage = '启动浏览器';
+      stage('启动浏览器');
       try {
         combined.throwIfAborted();
         if (this.loginOpen)
@@ -665,22 +755,29 @@ export class DouyinPlatform implements SocialPlatform {
             'auth',
           );
         if (this.idleTimer) clearTimeout(this.idleTimer);
-        ctx = await this.launch(visible);
-        this.operationStage = '创建页面';
+        this.launching ??= this.launch(visible).finally(() => { this.launching = undefined; });
+        ctx = await this.launching;
+        combined.throwIfAborted();
+        meter.ready();
+        stage('创建页面');
         if (kind === 'chat') {
           if (!this.chatPage || this.chatPage.isClosed()) {
-            this.chatPage = ctx.pages().find(tab => tab.url() === 'about:blank') ?? await ctx.newPage();
+            this.chatPage = await ctx.newPage();
             this.chatPageLoadedAt = 0;
             await this.chatPage.route('**/*', route => {
               const request = route.request(), kind = request.resourceType();
               const recommendationMedia = kind === 'media' || (kind === 'image' && !/\/obj\/|emoji|emoticon|sticker/i.test(request.url()));
-              return this.keepOwnerChatWarm() && recommendationMedia ? route.abort() : route.continue();
+              return this.keepOwnerChatWarm() && recommendationMedia ? route.abort() : route.fallback();
             });
           }
           p = this.chatPage;
           if (!this.background()) await p.bringToFront();
         } else {
-          p = kind === 'send' ? await ctx.newPage() : ctx.pages().find(tab => tab !== this.chatPage) ?? await ctx.newPage();
+          if (kind === 'send') p = await ctx.newPage();
+          else {
+            if (!this.mainPage || this.mainPage.isClosed()) this.mainPage = await ctx.newPage();
+            p = this.mainPage;
+          }
           await this.guardCommentPage(p);
         }
         combined.throwIfAborted();
@@ -694,12 +791,13 @@ export class DouyinPlatform implements SocialPlatform {
           data = this.capture(p);
           this.pageData.set(p, data);
         }
-        this.operationStage = '打开网页';
+        stage('打开网页');
         const recheckingOriginal = kind === 'main' && this.verificationReturnUrl === this.verificationUrl(url);
         const current = new URL(p.url());
         const onWarmChat = warmChat && current.origin === ORIGIN && current.pathname === '/user/self';
         const refreshWarm = warmChat && Date.now() - this.chatPageLoadedAt >= 35000;
-        if ((!onWarmChat && p.url() !== destination) || refreshWarm || url === ORIGIN + '/user/self' || recheckingOriginal) {
+        const expired = kind === 'main' && Date.now() - (this.pageAt.get(p) ?? 0) >= 30000;
+        if (expired || (!onWarmChat && p.url() !== destination) || refreshWarm || url === ORIGIN + '/user/self' || recheckingOriginal) {
           data.searchEvidence = undefined;
           data.creators.clear();
           data.videos.clear();
@@ -707,14 +805,17 @@ export class DouyinPlatform implements SocialPlatform {
           data.commentPictures.clear();
           data.rows = [];
           data.pages = [];
+          data.pending = new Set();
           data.self = undefined;
           await p.goto(destination, { waitUntil: 'domcontentloaded', timeout: this.timeoutMs() });
+          this.pageAt.set(p, Date.now());
           if (kind === 'chat') this.chatPageLoadedAt = Date.now();
         }
         if (new URL(p.url()).origin !== ORIGIN)
           throw new PlatformError('官网跳转到了未支持的地址，停止本次操作。', 'rejected');
         await this.checkPageBlock(p);
-        this.operationStage = kind === 'chat' ? '读取群聊' : '读取网页';
+        meter.navigated();
+        stage(label);
         const result = await action(p, data);
         combined.throwIfAborted();
         if (kind === 'main' && this.verificationReturnUrl === this.verificationUrl(url)) {
@@ -722,6 +823,7 @@ export class DouyinPlatform implements SocialPlatform {
           this.verification = undefined;
           this.verificationReturnUrl = undefined;
         }
+        success = true;
         return result;
       } catch (error) {
         this.detail = combined.aborted
@@ -729,11 +831,13 @@ export class DouyinPlatform implements SocialPlatform {
             ? signal.reason?.name === 'TimeoutError'
               ? '本次任务达到上游等待上限，已停止。'
               : '本次任务被上游取消；这不是网页加载等待时间到期。'
-            : '本次操作达到总等待上限，已停止；不会无限等待。'
+            : label === '读取评论'
+              ? '抖音读取评论达到 ' + budgetMs / 1000 + ' 秒上限，停在「' + this.operationStage + '」。'
+              : '本次操作达到总等待上限，已停止；不会无限等待。'
           : browserFailureReason(error);
         this.lastFailure = {
           at: new Date().toISOString(),
-          stage: this.operationStage,
+          stage: chat ? this.chatStage : this.operationStage,
           reason: this.detail,
           elapsedMs: Math.max(0, Date.now() - started),
           waitSeconds: this.timeoutMs() / 1000,
@@ -742,31 +846,31 @@ export class DouyinPlatform implements SocialPlatform {
         throw new PlatformError(this.detail, 'network');
       } finally {
         combined.removeEventListener('abort', abort);
-        if (kind === 'send' && p && !p.isClosed()) await p.close().catch(() => {});
-        if (ctx) {
-          const warm = this.keepOwnerChatWarm() && Boolean(this.chatPage && !this.chatPage.isClosed());
-          if ((this.releaseAfterTask() && !warm) || combined.aborted || this.stopped || !this.enabled()) {
-            await ctx.close().catch(() => {});
+        const warm = this.keepOwnerChatWarm() && Boolean(this.chatPage && !this.chatPage.isClosed());
+        if (p && !p.isClosed()) {
+          if (kind === 'send' || combined.aborted || (this.releaseAfterTask() && !(warm && chat)))
+            await p.close().catch(() => {});
+          else
+            await p.locator('video,audio').evaluateAll(nodes => nodes.forEach(node =>
+              (node as HTMLMediaElement).pause())).catch(() => {});
+        }
+        this.visitors--;
+        if (ctx && !this.visitors && this.context === ctx) {
+          if ((this.releaseAfterTask() && !warm) || combined.aborted || this.stopped || !this.enabled() || this.paused) {
+            this.closing = ctx.close().catch(() => {}).finally(() => { this.closing = undefined; });
+            await this.closing;
           } else {
-            if (warm && this.releaseAfterTask() && kind === 'main' && p && !p.isClosed())
-              await p.close().catch(() => {});
-            if (this.groupListening() || warm) {
-              for (const tab of ctx.pages())
-                await tab.locator('video,audio').evaluateAll(nodes => nodes.forEach(node =>
-                  (node as HTMLMediaElement).pause())).catch(() => {});
-            }
-            if (!this.groupListening() || (warm && this.releaseAfterTask())) {
-              const ownedContext = ctx;
-              this.idleTimer = setTimeout(() => {
-                if (this.context === ownedContext && !this.loginOpen)
-                  void ownedContext.close().catch(() => {});
-              }, 30000);
-              this.idleTimer.unref();
-            }
+            const ownedContext = ctx;
+            this.idleTimer = setTimeout(() => {
+              if (this.context === ownedContext && !this.loginOpen)
+                this.closing = ownedContext.close().catch(() => {}).finally(() => { this.closing = undefined; });
+            }, warm ? 35000 : 90000);
+            this.idleTimer.unref();
           }
         }
+        meter.finish(success, chat ? this.chatStage : this.operationStage);
       }
-    });
+    }, signal, cancelled, kind === 'main' ? 'read' : kind === 'chat' ? 'chat' : 'exclusive');
   }
   async openLogin() {
     return this.serial(async () => {
@@ -862,8 +966,11 @@ export class DouyinPlatform implements SocialPlatform {
     if (!force && cached?.context === ctx && Date.now() - cached.at < maxAgeMs) return cached.account;
     const check = await ctx.newPage(),
       identity = this.capture(check);
+    const cancel = () => { void check.close().catch(() => {}); };
+    page.once('close', cancel);
     try {
-      await check.goto(ORIGIN + '/user/self', { waitUntil: 'domcontentloaded', timeout: 22000 });
+      if (page.isClosed()) throw new PlatformError('会话页面已关闭，停止核对账号。', 'network');
+      await check.goto(ORIGIN + '/user/self', { waitUntil: 'domcontentloaded', timeout: Math.min(25000, this.timeoutMs()) });
       await this.settle(
         check,
         identity,
@@ -871,20 +978,21 @@ export class DouyinPlatform implements SocialPlatform {
           await this.selfReady(check, identity);
           return !!identity.self && validSecUid(identity.self.id);
         },
-        12000,
+        Math.min(30000, this.timeoutMs()),
       );
       if (!identity.self || !validSecUid(identity.self.id))
         throw new PlatformError('抖音群聊尚未核实当前Bot账号，先保留消息稍后再查。', 'auth');
       this.groupIdentityCache = { context: ctx, account: identity.self, at: Date.now() };
       return identity.self;
     } finally {
+      page.off('close', cancel);
       await check.close().catch(() => {});
       if (!this.background()) await page.bringToFront();
     }
   }
 
   async incomingMentions(accountId: string, signal?: AbortSignal) {
-    return this.visit(ORIGIN + '/jingxuan', async p => {
+    return this.visit('查看提及', 3, ORIGIN + '/jingxuan', async p => {
       if ((await this.groupIdentity(p)).id !== accountId)
         throw new PlatformError('抖音当前账号和已连接账号不同，停止接收提及。', 'auth');
       await this.dismiss(p);
@@ -893,7 +1001,7 @@ export class DouyinPlatform implements SocialPlatform {
   }
 
   async incomingShares(accountId: string, peer: string, signal?: AbortSignal) {
-    return this.visit(ORIGIN + '/jingxuan', async p => {
+    return this.visit('主人分享', 4, ORIGIN + '/jingxuan', async p => {
       if ((await this.groupIdentity(p)).id !== accountId)
         throw new PlatformError('抖音当前账号和已连接账号不同，停止接收分享。', 'auth');
       await this.dismiss(p);
@@ -902,15 +1010,16 @@ export class DouyinPlatform implements SocialPlatform {
   }
 
   async incomingOwnerChat(account: string, peer: string, signal?: AbortSignal) {
-    return this.visit(ORIGIN + '/jingxuan', async p => {
+    return this.visit('主人私信', 4, ORIGIN + '/jingxuan', async p => {
       if ((await this.groupIdentity(p)).id !== account)
         throw new PlatformError('抖音当前账号与主人私信绑定不符。', 'auth');
       await this.dismiss(p);
-      this.operationStage = '打开主人私信会话';
+      this.chatStage = '打开主人私信会话';
       try {
         const previous = this.ownerEmojiCatalog;
         const refresh = previous?.account !== account || Date.now() - previous.at > 15 * 60000;
         const chat = await readDouyinOwnerMessages(p, peer, refresh);
+        this.watchOwner(p);
         if (refresh || chat.emojiCatalog?.length)
           this.ownerEmojiCatalog = { account, at: Date.now(), names: chat.emojiCatalog ?? [] };
         return { ...chat, emojiCatalog: this.ownerEmojiCatalog?.account === account ? this.ownerEmojiCatalog.names : [] };
@@ -924,11 +1033,11 @@ export class DouyinPlatform implements SocialPlatform {
   async sendOwnerChat(binding: {
     account: string; peer: string; conversation: string; messageId: string;
   }, draft: string, reserve: () => void, signal?: AbortSignal) {
-    return this.visit(ORIGIN + '/jingxuan', async p => {
+    return this.visit('回复主人', 4, ORIGIN + '/jingxuan', async p => {
       if ((await this.groupIdentity(p, false, 25000)).id !== binding.account)
         throw new PlatformError('抖音登录账号已变化，未发送。', 'auth');
       await this.dismiss(p);
-      this.operationStage = '在主人私信会话核对并提交';
+      this.chatStage = '在主人私信会话核对并提交';
       try {
         return await replyDouyinOwner(p, binding, draft, reserve,
           this.ownerEmojiCatalog?.account === binding.account ? this.ownerEmojiCatalog.names : undefined);
@@ -939,7 +1048,7 @@ export class DouyinPlatform implements SocialPlatform {
   }
 
   async incomingComment(notice: DouyinMention, signal?: AbortSignal): Promise<PublicComment | undefined> {
-    return this.visit(playerUrl(notice.oid), async (p, data) => {
+    return this.visit('定位提及', 3, playerUrl(notice.oid), async (p, data) => {
       await this.commentArea(p, data, notice.oid);
       const find = () => data.rows.find(c => c.id === notice.cid && c.target.oid === notice.oid &&
         c.target.parent === notice.cid && c.authorId === notice.sender);
@@ -950,7 +1059,7 @@ export class DouyinPlatform implements SocialPlatform {
   }
 
   async readGroup(binding: GroupBinding, signal?: AbortSignal) {
-    return this.visit(
+    return this.visit('读取群聊', 1,
       ORIGIN + '/jingxuan',
       async (p) => {
         const account = await this.groupIdentity(p);
@@ -975,7 +1084,7 @@ export class DouyinPlatform implements SocialPlatform {
     let stage = '核对账号',
       attempted = false;
     try {
-      return await this.visit(
+      return await this.visit('发送群聊', 2,
         ORIGIN + '/jingxuan',
         async (p) => {
           try {
@@ -1006,10 +1115,10 @@ export class DouyinPlatform implements SocialPlatform {
     }
   }
   async account(signal?: AbortSignal): Promise<Account> {
-    return this.visit(
+    return this.visit('核对账号', 3,
       ORIGIN + '/user/self',
       async (p, data) => {
-        await this.settle(p, data, () => this.selfReady(p, data), 12000);
+        await this.settle(p, data, () => this.selfReady(p, data), this.timeoutMs());
         if (!data.self)
           throw new PlatformError(
             '尚未确认抖音登录账号；请在配置页打开独立Edge登录。浏览公开内容不需要先登录。',
@@ -1031,7 +1140,7 @@ export class DouyinPlatform implements SocialPlatform {
   async search(query: string, page = 1, signal?: AbortSignal) {
     if (!query.trim() || query.length > 120) throw new PlatformError('检索词应为1–120字。');
     if (page !== 1) throw new PlatformError('抖音搜索目前支持读取首屏。');
-    return this.visit(
+    return this.visit('搜索作品', 0,
       ORIGIN + '/search/' + encodeURIComponent(query) + '?type=video',
       async (p, data) => {
         await this.dismiss(p);
@@ -1054,7 +1163,7 @@ export class DouyinPlatform implements SocialPlatform {
   async resolveCreator(input: string, signal?: AbortSignal): Promise<Account> {
     const parsed = parseFocusAccount(input, 'douyin');
     if (parsed.uid) return { id: parsed.uid, name: '抖音主人' };
-    return this.visit(
+    return this.visit('查找主人', 3,
       ORIGIN + '/search/' + encodeURIComponent(parsed.name!) + '?type=user',
       async (p, data) => {
         await this.dismiss(p);
@@ -1100,10 +1209,11 @@ export class DouyinPlatform implements SocialPlatform {
   async creatorVideos(owner: string, limit: number, signal?: AbortSignal) {
     if (!validSecUid(owner)) throw new PlatformError('抖音关注需要已经核实的用户主页身份。');
     const count = Math.max(1, Math.min(30, Math.trunc(limit)));
-    return this.visit(
+    return this.visit('主人作品', 3,
       ORIGIN + '/user/' + owner,
       async (p, data) => {
         await this.dismiss(p);
+        this.operationStage = '等待主人作品列表';
         const owned = () =>
           [...data.videos.values()]
             .filter((v) => v.ownerId === owner)
@@ -1132,10 +1242,10 @@ export class DouyinPlatform implements SocialPlatform {
                 }
               >();
               for (const a of document.querySelectorAll<HTMLAnchorElement>(
-                '[data-e2e="user-post-list"] a[href], [data-e2e="user-post-item"] a[href]',
+                '[data-e2e="user-post-list"] a[href], [data-e2e="user-post-item"] a[href], a[data-e2e="user-post-item"][href]',
               )) {
                 const u = new URL(a.href),
-                  id = u.pathname.match(/^\/video\/(\d+)\/?$/)?.[1];
+                  id = u.pathname.match(/^\/(?:video|note)\/(\d+)\/?$/)?.[1];
                 const title = (
                   a.getAttribute('title') ||
                   a.querySelector('img')?.getAttribute('alt') ||
@@ -1147,7 +1257,7 @@ export class DouyinPlatform implements SocialPlatform {
                     id,
                     aid: id,
                     title: title.slice(0, 200),
-                    url: 'https://www.douyin.com/video/' + id,
+                    url: u.origin + u.pathname,
                     ownerId: owner,
                     author,
                   });
@@ -1160,18 +1270,23 @@ export class DouyinPlatform implements SocialPlatform {
           p,
           data,
           async () => owned().length > 0 || (await fromPage()).length > 0,
-          12000,
+          this.timeoutMs(),
         );
         const items = owned().length ? owned().slice(0, count) : await fromPage();
-        if (!items.length)
-          throw new PlatformError('尚未读到主人公开作品；保留已有记录，稍后再查。', 'network');
+        if (!items.length) {
+          await this.checkPageBlock(p);
+          const current = new URL(p.url());
+          if (current.origin === ORIGIN && current.pathname.replace(/\/$/, '') === '/user/' + owner)
+            throw new OwnerListTimeout(this.timeoutMs() / 1000);
+          throw new PlatformError('抖音已离开绑定的主人主页，未继续读取作品和评论，已有记录保留。', 'network');
+        }
         return { items };
       },
       signal,
     );
   }
   async nextVideo(seen: string[] = [], signal?: AbortSignal): Promise<Video> {
-    return this.visit(
+    return this.visit('浏览推荐', 0,
       this.feedUrl ?? ORIGIN + '/jingxuan',
       async (p, data) => {
         await this.dismiss(p);
@@ -1418,7 +1533,7 @@ export class DouyinPlatform implements SocialPlatform {
     const id = douyinVideoId(input);
     const note = input.startsWith(ORIGIN + '/note/');
     if (part !== 1) throw new PlatformError('抖音视频请提供具体作品链接，暂不支持合集分集参数。');
-    return this.visit(
+    return this.visit('读取作品', 1,
       playerUrl(id),
       async (p, data) => {
         await this.dismiss(p);
@@ -1539,19 +1654,26 @@ export class DouyinPlatform implements SocialPlatform {
     data.rows = data.rows.slice(-180);
     return data.rows.some((c) => c.target.oid === id);
   }
-  private async commentArea(p: Page, data: Capture, id: string, refresh = true, composingTopLevel = false): Promise<void> {
-    this.operationStage = '加载评论区';
+  private async commentArea(p: Page, data: Capture, id: string, refresh = true, composingTopLevel = false, listOnly = false): Promise<void> {
+    this.operationStage = '核对评论所属作品';
+    const work = '[data-e2e-vid="' + id + '"], [data-aweme-id="' + id + '"]';
+    const ownButton = p.locator(work).locator('[data-e2e="feed-comment-icon"]');
+    // Only a list read may finish without an open panel. Posting and exact
+    // thread reads still have to locate and open the corresponding controls.
+    const received = () => listOnly && (data.rows.some(c => c.target.oid === id && c.target.root === c.id) ||
+      data.pages.some(x => x.oid === id && x.root === '0' && x.cursor === '0' && x.empty));
     await this.settle(
       p,
       data,
-      async () => Boolean(await this.pageVideo(p, data, id)),
+      async () => received() || (listOnly && await ownButton.filter({ visible: true }).count() > 0) ||
+        Boolean(await this.pageVideo(p, data, id)),
       this.timeoutMs(),
     );
     await this.dismiss(p);
+    this.operationStage = '等待评论入口';
     const rows = p.locator('[data-e2e="comment-item"]');
-    const work = '[data-e2e-vid="' + id + '"], [data-aweme-id="' + id + '"]';
-    const ownButton = p.locator(work).locator('[data-e2e="feed-comment-icon"]');
     const visible = async () => {
+      if (received()) return true;
       if (composingTopLevel && await p.locator('.comment-input-inner-container:visible').count() === 1) return true;
       const matched = await this.pageComments(p, data, id);
       if (await ownButton.count())
@@ -1560,6 +1682,8 @@ export class DouyinPlatform implements SocialPlatform {
     };
     // A panel which is still mounting must not be toggled shut by an impatient second click.
     await this.settle(p, data, visible, 1200);
+    if (listOnly && !received() && await ownButton.filter({ visible: true, hasText: /^\s*抢首评\s*$/ }).count())
+      return;
     for (let attempt = 0; attempt < 2 && !(await visible()); attempt++) {
       const buttons = await ownButton.count() ? ownButton : p.locator('[data-e2e="feed-comment-icon"]');
       // The feed behind a work overlay can have an identical button at the same coordinates.
@@ -1583,6 +1707,7 @@ export class DouyinPlatform implements SocialPlatform {
       if (index >= 0) await buttons.nth(index).dispatchEvent('click');
       else if (await tab.count() === 1) await tab.dispatchEvent('click');
       else break;
+      this.operationStage = '等待读取评论列表';
       await this.settle(
         p,
         data,
@@ -1595,12 +1720,14 @@ export class DouyinPlatform implements SocialPlatform {
       // Only an already populated but hidden panel gets a second opening attempt.
       if (await ownButton.count() || !(await rows.count())) break;
     }
-    await Promise.allSettled([...data.pending]);
+    if (data.pending.size && !received())
+      await Promise.race([Promise.allSettled([...data.pending]), p.waitForTimeout(1200)]);
     await this.pageComments(p, data, id);
-    if (refresh && !(composingTopLevel && await visible()) && !data.rows.some((c) => c.target.oid === id) && !(await rows.count())) {
+    if (refresh && !received() && !(composingTopLevel && await visible()) && !data.rows.some((c) => c.target.oid === id) && !(await rows.count())) {
       // One read-only refresh, only after the configured loading wait. Never retry a write.
+      this.operationStage = '刷新评论页面';
       await p.reload({ waitUntil: 'domcontentloaded', timeout: this.timeoutMs() });
-      await this.commentArea(p, data, id, false, composingTopLevel);
+      await this.commentArea(p, data, id, false, composingTopLevel, listOnly);
     }
   }
   private async scrollComments(p: Page, data: Capture, id: string, waitMs: number) {
@@ -1776,10 +1903,10 @@ export class DouyinPlatform implements SocialPlatform {
     if (page > 3) throw new PlatformError('抖音单次最多查看前三页评论。');
     if (cursor !== undefined && !/^\d{1,24}$/.test(cursor))
       throw new PlatformError('抖音评论游标无效。');
-    return this.visit(
+    return this.visit('读取评论', 2,
       playerUrl(t.oid),
       async (p, data) => {
-        await this.commentArea(p, data, t.oid);
+        await this.commentArea(p, data, t.oid, true, false, t.root === '0' && page === 1 && !cursor);
         if (t.root !== '0') await this.revealThread(p, data, t);
         // Reconstruct the requested cursor after a cold start, without replaying an API request.
         const deadline = Date.now() + this.timeoutMs();
@@ -1787,7 +1914,8 @@ export class DouyinPlatform implements SocialPlatform {
         for (let step = 0; step < 20 && Date.now() < deadline; step++) {
           const reachedCursor =
             !cursor || data.pages.some((x) => x.oid === t.oid && x.root === t.root && x.cursor === cursor);
-          if (reachedCursor && step >= page - 1) break;
+          if (reachedCursor && (cursor || step >= page - 1)) break;
+          this.operationStage = '读取后续评论';
           const moved = await this.scrollComments(
             p,
             data,
@@ -1811,6 +1939,8 @@ export class DouyinPlatform implements SocialPlatform {
         this.detail = rows.length
           ? '已读取官网提供的评论；未登录时数量可能受限。'
           : firstPrompt ? '目标作品显示「抢首评」，本次没有读到可核实的评论。'
+          : t.root === '0' && !cursor && latest?.empty && latest.cursor === '0'
+            ? '官网返回该作品的空评论列表，本次没有读到评论。'
           : await p.locator('[data-e2e="comment-item"]').count()
             ? '网页有评论节点，但未核实可读正文和作品归属，已忽略不确定楼层。不能据此判断作品没有评论。'
             : '评论正文尚未读取成功；此结果不能证明登录失效。可稍后重读，或在配置页检查对应作品页面。';
@@ -1861,12 +1991,15 @@ export class DouyinPlatform implements SocialPlatform {
         };
       },
       signal,
+      false,
+      // One wall-clock budget for the first panel, refresh and cursor work.
+      this.timeoutMs() * 2 + 5000,
     );
   }
   async commentImages(raw: CommentTarget, limit: number, signal?: AbortSignal) {
     const target = douyinTarget(raw);
     if (target.parent === '0') throw new PlatformError('请指定一个有配图的评论楼层。');
-    return this.visit(playerUrl(target.oid), async (p, data) => {
+    return this.visit('查看配图', 2, playerUrl(target.oid), async (p, data) => {
       await this.commentArea(p, data, target.oid);
       await this.revealThread(p, data, target);
       await this.pageComments(p, data, target.oid);
@@ -1883,7 +2016,7 @@ export class DouyinPlatform implements SocialPlatform {
       throw new PlatformError('目标作品未核实为对应图文。');
     if (!indices.length || indices.length > 6 || indices.some(i => !Number.isSafeInteger(i) || i < 1 || i > 100))
       throw new PlatformError('图文读取范围无效。');
-    return this.visit(playerUrl(id), async (p, data) => {
+    return this.visit('读取图集', 1, playerUrl(id), async (p, data) => {
       await this.dismiss(p);
       await this.settle(p, data, async () => {
         await this.pageVideo(p, data, id);
@@ -1956,7 +2089,7 @@ export class DouyinPlatform implements SocialPlatform {
   async frames(video: Video, times: number[], signal?: AbortSignal) {
     const id = douyinVideoId(video.url);
     if (id !== douyinVideoId(video.id)) throw new PlatformError('采样地址与视频编号不一致。');
-    return this.visit(
+    return this.visit('查看画面', 1,
       playerUrl(id),
       async (p, data) => {
         await this.dismiss(p);
@@ -2070,9 +2203,9 @@ export class DouyinPlatform implements SocialPlatform {
       throw new PlatformError('评论内容应为1–1000字。', 'rejected');
     if (!expectedAccountId) throw new PlatformError('尚未核对抖音账号，未提交。', 'auth');
     let sendClicked = false;
-    let stage = (this.operationStage = '核对账号');
+    let stage = '核对账号';
     try {
-      return await this.visit(
+      return await this.visit('发表评论', 3,
         playerUrl(t.oid),
         async (p, data) => {
           this.operationStage = stage;
@@ -2300,7 +2433,8 @@ export class DouyinPlatform implements SocialPlatform {
     this.stopped = true;
     if (this.idleTimer) clearTimeout(this.idleTimer);
     await this.context?.close().catch(() => {});
-    await this.queue;
+    this.watchId++;
+    await this.queue.drain();
     this.loginOpen = false;
   }
 }

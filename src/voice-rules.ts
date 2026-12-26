@@ -35,7 +35,7 @@ export const VOICE_RULES: {
   {
     id: 'aside',
     title: '保留有语气的动作',
-    description: '只有同一个动作反复出现才提醒。只考虑眼前这句，喜欢的表情和动作照常用。',
+    description: '同一个动作或语气标记反复出现才提醒，比如句句带“（笑）”。看这次的语气，适合就留。',
     example: '连续几条都以“（点头）”收尾。',
     exception: '不同动作分别计数，括号里的事实说明不算动作。',
   },
@@ -91,7 +91,7 @@ export function draftingHint(recent: string[], cfg: Options, parent = '') {
         : line && [...line].length <= 8 && !/[我你他她咱]/u.test(line)
           ? '结合前后楼听语气，意思不明就留余地。'
           : '当面会怎么接这位？玩梗可顺着设定，真问就答清楚。';
-  const flow = cfg.deFishDisabled?.includes('structure')
+  const flow = cfg.deFishDisabled?.includes('structure') || repeated
     ? '' : '用自己的口气。别楼只作背景，有话展开，说完就停。';
   return '若发评，' + cue + flow + repeated;
 }
@@ -140,7 +140,7 @@ function patterns(text: string) {
   const actions = new Set(
     Array.from(
       s.matchAll(
-        /[（(]((?:轻轻|疯狂|猛|使劲|认真)?(?:点头|摇头|摊手|捂脸|挠头|歪头|拍手|鼓掌|挥手|眨眼|偷笑|叉腰|探头|叹气|扶额|笑哭|鞠躬|比心|抱抱))[）)]/gu,
+        /[（(]((?:轻轻|疯狂|猛|使劲|认真)?(?:点头|摇头|摊手|捂脸|挠头|歪头|拍手|鼓掌|挥手|眨眼|偷笑|叉腰|探头|叹气|扶额|笑哭|笑|鞠躬|比心|抱抱))[）)]/gu,
       ),
       (m) => m[1],
     ),
@@ -214,6 +214,12 @@ export function styleReminder(
     }
   }
   if (!labels.size) return '';
+  const last = recent.slice(-5);
+  if (labels.has('中途停顿再补一段') && last.length === 5 &&
+      last.every(t => /\S\s*——\s*\S/u.test(t)) && (!draft || draft.includes('——'))) {
+    const aside = labels.has('括号里的“笑”') ? '，还常加“（笑）”' : '';
+    return '刚才连着五条都用破折号停顿再补一句' + aside + '。这次直接聊最想说的那句，有必要再展开。';
+  }
   const used = [...labels].slice(0, 3).join('、');
   if (draft && labels.has('中途停顿再补一段'))
     return '近期有重复（' + used + '）。试着读到停顿处，后面还想聊吗？新意或包袱就留。';

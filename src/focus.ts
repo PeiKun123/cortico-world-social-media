@@ -25,6 +25,7 @@ export interface FocusWork {
   video: PublicVideo;
 }
 export interface FocusCheck {
+  checkedVideoIds?: string[];
   autoReplySince?: number;
   autoReplySeen?: Record<string, string[]>;
   commentScans?: Record<string, { cursor?: string; baseline?: boolean }>;
@@ -32,6 +33,13 @@ export interface FocusCheck {
   nextAt: number;
   cursor?: number;
   error?: string;
+}
+// Only a verified creator page without a loaded list permits a cached comment scan.
+// Other network failures, login prompts and rate limits must stop the round.
+export class OwnerListTimeout extends PlatformError {
+  constructor(seconds: number) {
+    super('等待 ' + seconds + ' 秒后仍未读到可核对的主人作品，已有记录保留。', 'network');
+  }
 }
 export function parseFocusAccount(
   raw: string,
@@ -123,6 +131,7 @@ export class OwnerFocus {
             at: storedCheck.at,
             nextAt: storedCheck.nextAt,
             cursor: storedCheck.cursor,
+            checkedVideoIds: storedCheck.checkedVideoIds,
             error: storedCheck.error,
           }
         : undefined;
@@ -180,32 +189,9 @@ export class OwnerFocus {
       },
       check,
       limit: this.settings.maxVideos,
-      works: works.map((w) => {
-        const sends = this.store
-          .outbox()
-          .filter(
-            (r) =>
-              r.platform === this.platform &&
-              r.accountId === accountId &&
-              r.target.oid === w.video.aid,
-          );
-        const accepted = sends.filter((r) => r.status === 'sent');
-        return {
-          ...w.video,
-          participation: accepted.some((r) => r.visibility?.status === 'public')
-            ? 'public'
-            : accepted.some((r) => r.visibility?.status === 'self-only')
-              ? 'limited'
-              : accepted.length
-                ? 'accepted'
-                : sends.some((r) => r.status === 'unknown' || r.status === 'sending')
-                  ? 'unknown'
-                  : this.store.hasSend(this.platform, accountId, w.video.aid)
-                    ? 'accepted'
-                    : 'unseen',
-          comments: accepted.length,
-        };
-      }),
+      works: works.map(({ video }) => ({
+        ...video, ...this.store.workParticipation(this.platform, accountId, video.aid),
+      })),
     };
   }
   async poll(
@@ -230,6 +216,8 @@ export class OwnerFocus {
     this.polling = true;
     let partialError: string | undefined;
     const douyin = this.platform === 'douyin';
+    const bili = this.platform === 'bilibili';
+    const checkedVideoIds = bili ? [] as string[] : undefined;
     // The adapter bounds each visit separately. Allow the creator list and comments
     // one shared, finite round budget, independent of the number of works/pages.
     const roundMs = douyin ? 2 * douyinOperationBudgetMs(this.cfg.douyinBrowser?.pageWaitSeconds)
@@ -260,26 +248,50 @@ export class OwnerFocus {
       }
       if (!binding) return;
       const resolvedBinding = binding;
-      const response = await adapter.creatorVideos(
-        resolvedBinding.ownerId,
-        this.settings.maxVideos,
-        combined,
-      );
-      if (!this.settings.enabled || this.settings.account.trim() !== resolvedBinding.input) return;
-      const works = response.items
-        .slice(0, this.settings.maxVideos)
-        .filter((v) => v.ownerId === resolvedBinding.ownerId)
-        .map((v) => ({
-          platform: this.platform,
-          accountId: account.id,
-          ownerId: resolvedBinding.ownerId,
-          video: { ...v, updatedAt: new Date().toISOString() },
-        }));
+      let works: FocusWork[], cached = false;
+      try {
+        const response = await adapter.creatorVideos(
+          resolvedBinding.ownerId,
+          this.settings.maxVideos,
+          combined,
+        );
+        const updatedAt = new Date().toISOString();
+        works = response.items
+          .slice(0, this.settings.maxVideos)
+          .filter((v) => v.ownerId === resolvedBinding.ownerId)
+          .map((v) => ({
+            platform: this.platform,
+            accountId: account.id,
+            ownerId: resolvedBinding.ownerId,
+            video: { ...v, updatedAt },
+          }));
+      } catch (error) {
+        if (!douyin || !(error instanceof OwnerListTimeout) || combined.aborted ||
+            !autoConfigured || !prior?.autoReplySince) throw error;
+        // Only the most recent batch for this exact binding. Never renew its timestamp,
+        // announce old works as new, or reset the baseline when the list is unavailable.
+        works = this.store.focusWorks().filter(w => w.platform === this.platform &&
+          w.accountId === account.id && w.ownerId === resolvedBinding.ownerId &&
+          w.video.ownerId === resolvedBinding.ownerId);
+        const last = works.at(-1)?.video.updatedAt;
+        const age = Date.now() - Date.parse(last ?? '');
+        if (!(age >= 0 && age <= 30 * 60000)) throw error;
+        works = works.filter(w => w.video.updatedAt === last).slice(0, this.settings.maxVideos);
+        cached = true;
+        partialError = error.message + ' 本轮仅检查近期已核实作品的评论，新作品待下轮刷新。';
+      }
+      if (!this.settings.enabled || this.settings.account.trim() !== resolvedBinding.input ||
+          (cached && !this.settings.autoReplyNewComments)) return;
+      if (bili) {
+        works = [...new Map(works.map(w => [w.video.aid, w])).values()]
+          .sort((a, b) => (b.video.publishedAt ?? 0) - (a.video.publishedAt ?? 0));
+      }
       const name = works.find((w) => w.video.author)?.video.author;
-      if (name && this.platform !== 'bilibili')
-        this.store.saveFocusBinding({ ...resolvedBinding, name });
-      this.store.saveFocusWorks(works);
-      for (const w of works) this.store.rememberVideo({ ...w.video });
+      if (!cached) {
+        if (name && name !== resolvedBinding.name && this.platform !== 'bilibili')
+          this.store.saveFocusBinding({ ...resolvedBinding, name });
+        this.store.saveFocusWorks(works);
+      }
       const target = (aid: string) => ({
         oid: aid,
         type: isPublicPostPlatform(this.platform) ? PUBLIC_POST_TYPES[this.platform] : this.platform === 'douyin' ? 2 : 1,
@@ -287,7 +299,7 @@ export class OwnerFocus {
         parent: '0',
       });
       // At most one new-work invitation plus two public thread opportunities per check.
-      const fresh = works.find(
+      const fresh = cached ? undefined : works.find(
         (w) =>
           !this.store.hasSend(this.platform, account.id, w.video.aid) &&
           !this.store.getInbox(
@@ -320,7 +332,7 @@ export class OwnerFocus {
       const auto = Boolean(this.settings.autoReplyNewComments);
       const autoReplySeen = Object.fromEntries(
         Object.entries(prior?.autoReplySeen ?? {}).filter(([id]) =>
-          works.some((w) => w.video.aid === id),
+          cached || works.some((w) => w.video.aid === id),
         ),
       );
       const autoReplySince = prior?.autoReplySince ?? now / 1000;
@@ -330,9 +342,12 @@ export class OwnerFocus {
       const recent = works.slice(0, auto ? this.settings.maxVideos : 3),
         selected = (this.platform === 'xiaohongshu' ? fresh : undefined) ??
           (recent.length ? recent[(prior?.cursor ?? 0) % recent.length] : undefined);
-      // Rotate the first slot too, so one slow newest work cannot starve all older works.
+      // Bilibili always checks the newest three. Rotate only the remaining slot.
+      const older = recent.slice(3);
       const firstTwo = douyin ? [selected, recent[0]] : [recent[0], selected];
-      const scan = auto
+      const scan = bili
+        ? recent.slice(0, 3).concat(older.length ? [older[(prior?.cursor ?? 0) % older.length]] : [])
+        : auto && !cached
         ? [
             ...new Map(
               [...firstTwo, recent[((prior?.cursor ?? 0) + 1) % Math.max(1, recent.length)]]
@@ -343,7 +358,8 @@ export class OwnerFocus {
         : selected
           ? [selected]
           : [];
-      for (const selected of scan) {
+      let opportunities = 0;
+      for (const [index, selected] of scan.entries()) {
         const workId = selected.video.aid;
         const previousScan = scanAllComments ? commentScans[workId] : undefined;
         const firstAutoScan = !autoReplySeen[workId] || (scanAllComments && !previousScan);
@@ -353,7 +369,21 @@ export class OwnerFocus {
         >; nextCursor?: string };
         combined.throwIfAborted();
         startedComments = true;
-        const head = await adapter.comments(target(workId), 1, combined) as CommentPage;
+        // Share the existing round budget. One slow video must leave time for the others.
+        const workSignal = bili
+          ? AbortSignal.any([combined, AbortSignal.timeout(Math.max(1,
+              Math.floor((now + roundMs - Date.now()) / (scan.length - index))))])
+          : combined;
+        let head: CommentPage;
+        try {
+          head = await adapter.comments(target(workId), 1, workSignal) as CommentPage;
+        } catch (error) {
+          if (!bili || combined.aborted || (error instanceof PlatformError &&
+              ['auth', 'rate'].includes(error.kind))) throw error;
+          partialError = '部分评论区未读到（av' + workId + '），其他作品继续检查。';
+          continue;
+        }
+        checkedVideoIds?.push(workId);
         const pages = [{ data: head, baseline: firstAutoScan }];
         // Check the head on every round, then use the remaining slots to continue the previous sweep.
         let cursor = previousScan?.cursor ?? head.nextCursor;
@@ -361,11 +391,12 @@ export class OwnerFocus {
         let stopAfterSaving: { error: unknown } | undefined;
         if (auto) for (let page = 2; page <= 3 && cursor; page++) {
           try {
-            const data = await adapter.comments(target(workId), page, combined, cursor) as CommentPage;
+            const data = await adapter.comments(target(workId), page, workSignal, cursor) as CommentPage;
             pages.push({ data, baseline });
             cursor = data.nextCursor === cursor ? undefined : data.nextCursor;
           } catch (error) {
-            if (douyin) {
+            if (douyin || (bili && (combined.aborted || (error instanceof PlatformError &&
+                ['auth', 'rate'].includes(error.kind))))) {
               // Commit the pages already read before reporting a timeout, cancellation or verification.
               stopAfterSaving = { error };
               break;
@@ -376,11 +407,12 @@ export class OwnerFocus {
           }
         }
         if (scanAllComments) commentScans[workId] = cursor ? { cursor, baseline } : {};
-        for (const { data } of pages) this.store.rememberComments(data);
+        this.store.rememberComments(...pages.map(({ data }) => data));
         const comments = pages.flatMap(({ data, baseline }) =>
           (data.items ?? []).flatMap(c => [c, ...(c.replies ?? [])]).map(c => ({ c, baseline })));
         let queued = 0;
         for (const { c, baseline } of comments) {
+          if (bili && !auto && opportunities >= 2) break;
           if ((!auto || (isPublicPostPlatform(this.platform) && !scanAllComments)) && queued >= 2) break;
           if (auto) {
             const fresh =
@@ -437,6 +469,7 @@ export class OwnerFocus {
           };
           this.store.addInbox(item);
           queued++;
+          opportunities++;
         }
         if (auto) {
           autoReplySeen[selected.video.aid] = [...seen].slice(-1000);
@@ -451,7 +484,8 @@ export class OwnerFocus {
       this.store.saveFocusCheck(key, {
         ...prior,
         at: completed,
-        nextAt: completed + interval * 60000,
+        checkedVideoIds,
+        nextAt: completed + (cached ? Math.min(interval, 5) : interval) * 60000,
         cursor: (prior?.cursor ?? 0) + 1,
         error: partialError,
       });
@@ -471,6 +505,7 @@ export class OwnerFocus {
         ...prior,
         ...(douyin && autoConfigured && startedComments ? { autoReplySince: prior?.autoReplySince ?? now / 1000 } : {}),
         at: douyin ? Date.now() : now,
+        checkedVideoIds,
         nextAt: Date.now() + retryMinutes * 60000,
         cursor: (prior?.cursor ?? 0) + Number(rotate),
         error: rotate ? reason + ' 已保留已读评论和待办，下轮轮换作品检查。' : reason,

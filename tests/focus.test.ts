@@ -4,7 +4,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { SocialStore } from '../src/store.ts';
 import { SOCIALMEDIA_DEFAULTS } from '../src/config.ts';
-import { OwnerFocus, parseFocusAccount } from '../src/focus.ts';
+import { OwnerFocus, OwnerListTimeout, parseFocusAccount } from '../src/focus.ts';
+import { PlatformError } from '../src/platform.ts';
 const dirs: string[] = [];
 afterEach(() => {
   for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
@@ -98,11 +99,14 @@ it('queues bounded new-work and comment opportunities once, retaining participat
     target: { oid: '99', type: 1, root: '0', parent: '0' },
   });
   x.store.updateSend('sent', { status: 'sent', receiptId: '888' });
+  const fullOutbox = vi.spyOn(x.store, 'outbox');
   expect(x.focus.status('42').works[0].participation).toBe('accepted');
+  expect(fullOutbox).not.toHaveBeenCalled();
 });
 
-it('rotates comment inspection across recent works and limits the visible scope', async () => {
+it('checks the three newest Bilibili works on every pass within the configured scope', async () => {
   const x = setup();
+  const individualWrites = vi.spyOn(x.store, 'rememberVideo');
   x.cfg.focus.account = '7';
   x.cfg.focus.maxVideos = 3;
   const inspected: string[] = [];
@@ -126,9 +130,41 @@ it('rotates comment inspection across recent works and limits the visible scope'
   await x.focus.poll(adapter, { id: '42', name: 'bot' });
   x.store.saveFocusCheck('42:7', { at: 0, nextAt: 0, cursor: 2 });
   await x.focus.poll(adapter, { id: '42', name: 'bot' });
-  expect(inspected).toEqual(['99', '98', '97']);
+  expect(inspected).toEqual(['99', '98', '97', '99', '98', '97', '99', '98', '97']);
+  expect(individualWrites).not.toHaveBeenCalled();
+  expect(new SocialStore(x.dir).videos().map(v => v.aid)).toEqual(['99', '98', '97']);
   x.cfg.focus.maxVideos = 1;
   expect(x.focus.status('42').works).toHaveLength(1);
+  x.store.saveFocusCheck('42:7', {at: 0, nextAt: 0});
+  await x.focus.poll(adapter, {id: '42', name: 'bot'});
+  expect(inspected.slice(9)).toEqual(['99']);
+});
+it('keeps the second work current, rotates older Bilibili works and does not repeat a comment', async () => {
+  const {cfg, focus, store} = setup();
+  Object.assign(cfg.focus, {account:'7', maxVideos: 8, autoReplyNewComments:true});
+  const account = {id:'42', name:'bot'};
+  const adapter = {
+    creatorVideos: async () => ({items:[5,3,2,4,1,6,7,8].map(n => ({
+      aid:String(n), id:'av'+n, title:'视频'+n, ownerId:'7', publishedAt:100-n, url:'https://www.bilibili.com/video/av'+n+'/',
+    }))}),
+    comments: async ({oid}:{oid:string}) => {
+      if (oid === '1') throw new PlatformError('超时','network');
+      return {items:oid === '2' ? [{id:'123', authorId:'8', author:'观众', text:'这回绿宝石能买什么',
+        createdAt:Date.now()/1000, target:{type:1,oid,root:'123',parent:'123'}}] : []};
+    },
+  };
+  for (let n=0;n<5;n++) {
+    store.saveFocusCheck('42:7',{...store.focusCheck('42:7'),at:0,nextAt:0});
+    await focus.poll(adapter,account);
+    expect(focus.status('42').check?.checkedVideoIds).toEqual(['2','3',String(n+4)]);
+    expect(focus.status('42').check?.error).toContain('av1');
+  }
+  expect(store.inbox().filter(i=>i.target.parent==='123')).toHaveLength(1);
+  const comments = vi.fn().mockRejectedValue(new PlatformError('请验证','rate'));
+  store.saveFocusCheck('42:7',{at:0,nextAt:0});
+  await focus.poll({...adapter,comments},account);
+  expect(comments).toHaveBeenCalledTimes(1);
+  expect(focus.status('42').check).toMatchObject({checkedVideoIds:[],error:'请验证'});
 });
 it('does not treat generated opportunities or other platforms as first contact', () => {
   const x = setup();
@@ -689,6 +725,45 @@ it('can catch up an already baselined owner comment when existing replies are ex
     { id: '42', name: 'bot' },
   );
   expect(x.store.inbox().filter((i) => i.target.parent === '101')).toHaveLength(1);
+});
+
+it('checks a single recent Douyin work on a list timeout without renewing old records or announcements', async () => {
+  const { cfg, store } = setup();
+  const ownerId = 'MS4wLjABAAAAfocus_owner', account = { id: 'bot', name: '小号' };
+  cfg.platforms.douyin.focus = { ...cfg.focus, account: ownerId, autoReplyNewComments: true, maxVideos: 3 };
+  const focus = new OwnerFocus(cfg, store, 'douyin');
+  const key = 'douyin:bot:' + ownerId, now = Date.now(), autoReplySince = now / 1000 - 3600;
+  const updatedAt = new Date(now - 10 * 60000).toISOString();
+  const known = { platform: 'douyin', accountId: account.id, ownerId,
+    video: { aid: '99', id: '99', ownerId, title: '作品', url: 'https://www.douyin.com/video/99', updatedAt } };
+  store.saveFocusWorks([
+    { ...known, video: { ...known.video, aid: '95', updatedAt: new Date(now - 15 * 60000).toISOString() } },
+    known, { ...known, video: { ...known.video, aid: '98' } },
+    { ...known, video: { ...known.video, aid: '97' }, accountId: 'another' },
+    { ...known, video: { ...known.video, aid: '96' }, ownerId: 'another' },
+  ]);
+  store.saveFocusCheck(key, { at: now - 600000, nextAt: 0, autoReplySince, autoReplySeen: { '99': ['100'], '95': ['90'] } });
+  const comments = vi.fn(async () => ({ items: ['100', '101'].map(id => ({ id, author: '路人', authorId: 'visitor',
+    text: '不错', createdAt: now / 1000, target: { type: 2, oid: '99', root: id, parent: id } })) }));
+  const timeout = async (): Promise<never> => { throw new OwnerListTimeout(45); };
+  await focus.poll({ creatorVideos: timeout, comments }, account);
+  expect(comments).toHaveBeenCalledTimes(1);
+  expect(comments).toHaveBeenCalledWith(expect.objectContaining({ oid: '99' }), 1, expect.any(AbortSignal));
+  expect(store.inbox().map(i => i.target.parent)).toEqual(['101']);
+  expect(store.focusCheck(key)).toMatchObject({ cursor: 1, autoReplySince,
+    error: expect.stringContaining('新作品待下轮刷新'), autoReplySeen: { '99': ['100','101'], '95': ['90'] } });
+  expect(store.focusWorks().find(w => w.video.aid === '99')).toEqual(known);
+  for (const error of [new PlatformError('请验证', 'auth'), new PlatformError('限流', 'rate'), new PlatformError('离线', 'network')]) {
+    store.saveFocusCheck(key, { ...store.focusCheck(key)!, nextAt: 0 });
+    await focus.poll({ creatorVideos: async () => { throw error; }, comments }, account);
+    expect(store.focusCheck(key)?.error).toBe(error.message);
+  }
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(now + 3600000);
+  try {
+    await focus.poll({ creatorVideos: timeout, comments }, account);
+    expect(comments).toHaveBeenCalledTimes(1);
+    expect(store.focusCheck(key)?.error).not.toContain('本轮仅检查');
+  } finally { clock.mockRestore(); }
 });
 
 it.each(['head', 'later', 'cancel'] as const)('bounds Douyin focus and preserves progress on %s', async mode => {

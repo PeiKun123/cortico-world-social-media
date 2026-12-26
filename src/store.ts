@@ -1,7 +1,9 @@
+import { retryBusy } from 'cortico/core/fs-busy.ts';
 import { ROAMING_PLATFORMS } from './config.ts';
 import type { DynamicPost } from './dynamic-publishing.ts';
 import type { DynamicOffer } from './dynamic-autonomy.ts';
 import { SendArchive } from './archive.ts';
+import { isReplyReceipt } from './platform.ts';
 import type { PublicDynamic } from './platforms/bilibili-dynamics.ts';
 import type { DouyinVerificationCheckpoint } from './platforms/douyin.ts';
 import { RESOURCE_DEFAULTS, type ResourceConfig } from './resources.ts';
@@ -17,6 +19,7 @@ import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import type { RoamSession } from './roaming.ts';
 import type {
+  BiliDraft,
   InboxItem,
   CommentTarget,
   SendRecord,
@@ -27,7 +30,34 @@ import type {
 } from './platform.ts';
 
 import type { FocusBinding, FocusWork, FocusCheck, Contact } from './focus.ts';
+type VideoInput = Pick<Video, 'aid' | 'id' | 'title' | 'url'> & Partial<Video>;
+type BiliNoticeKind = 'self_only' | 'unverified' | 'failed' | 'verification' | 'recovered';
+type BiliNoticeResult = 'sent' | 'failed' | 'unknown';
+// Only export a bounded reason. A platform error may contain arbitrary page text.
+function biliFailureReason(r: SendRecord) {
+  if (typeof r.rejectionCode === 'number') return 'refused';
+  const detail = r.detail ?? '';
+  if (/^浏览器启动与网页登录核验|^目标作品页面加载/.test(detail)) return 'page';
+  if (/^评论区|^作品页未出现评论区/.test(detail)) return 'comments';
+  if (/^网页尚未展示目标评论|^网页回复框与目标楼层/.test(detail)) return 'floor';
+  if (/^未找到Chrome或Edge/.test(detail)) return 'browser';
+  return 'failed';
+}
+// An account check can succeed just after -351 and the next poll report -101.
+// Match login loss and defer a standalone refusal for the same interval.
+const BILI_LOGIN_NOTICE_WINDOW_MS = 2 * 60000;
+interface BiliNoticeCheckpoint {
+  id: string;
+  accountId: string;
+  kind: BiliNoticeKind;
+  source: string;
+  at: number;
+  attempt: number;
+  status: BiliNoticeResult | 'claimed';
+}
 interface State {
+  biliDrafts?: Array<BiliDraft & { accountId: string }>;
+  biliNotices?: BiliNoticeCheckpoint[];
   douyinVerification?: DouyinVerificationCheckpoint;
   douyinOwnerReceipts?: Array<{ key: string; at: number; receipt?: string }>;
   dynamicOffers?: Record<string, DynamicOffer>;
@@ -113,6 +143,8 @@ export class SocialStore {
         )
           throw new Error();
         for (const key of [
+          'biliDrafts',
+          'biliNotices',
           'videos',
           'comments',
           'briefs',
@@ -240,7 +272,25 @@ export class SocialStore {
   focusWorks() {
     return structuredClone(this.state.focusWorks);
   }
+  // Only two scalar fields leave the store. A refresh must not clone every draft,
+  // quoted comment and receipt once per work.
+  workParticipation(platform: string, accountId: string, oid: string) {
+    let comments = 0, visible = false, limited = false, uncertain = false;
+    for (const r of this.state.outbox) {
+      if (r.platform !== platform || r.accountId !== accountId || r.target.oid !== oid) continue;
+      if (r.status === 'sent') {
+        comments++;
+        visible ||= r.visibility?.status === 'public';
+        limited ||= r.visibility?.status === 'self-only';
+      } else if (r.status === 'unknown' || r.status === 'sending') uncertain = true;
+    }
+    const participation = visible ? 'public' : limited ? 'limited' : comments ? 'accepted'
+      : uncertain ? 'unknown' : this.archive.has(platform, accountId, oid) ? 'accepted' : 'unseen';
+    return { comments, participation };
+  }
   saveFocusWorks(works: FocusWork[]) {
+    if (!works.length) return;
+    const { focusWorks, videos } = this.state;
     const keys = new Set(
       works.map(
         (w) => (w.platform ?? 'bilibili') + ':' + w.accountId + ':' + w.ownerId + ':' + w.video.aid,
@@ -255,14 +305,28 @@ export class SocialStore {
       ),
       ...structuredClone(works),
     ].slice(-100);
-    this.save();
+    // One creator-list fetch is a single update, including its timeline cards.
+    try {
+      for (const work of works) this.cacheVideo(work.video);
+      this.save(true);
+    } catch (error) {
+      this.state.focusWorks = focusWorks;
+      this.state.videos = videos;
+      throw error;
+    }
   }
   focusCheck(key: string) {
     return structuredClone(this.state.focusChecks[key]);
   }
   saveFocusCheck(key: string, value: FocusCheck) {
-    this.state.focusChecks[key] = structuredClone(value);
-    this.save();
+    const previous = this.state.focusChecks;
+    this.state.focusChecks = { ...previous, [key]: structuredClone(value) };
+    try {
+      this.save();
+    } catch (error) {
+      this.state.focusChecks = previous;
+      throw error;
+    }
   }
   private rememberContact(item: InboxItem) {
     if (
@@ -289,12 +353,14 @@ export class SocialStore {
   video(aid: string) {
     return structuredClone(this.state.videos.find((v) => v.aid === aid));
   }
-  rememberVideo(
-    video: Pick<Video, 'aid' | 'id' | 'title' | 'url'> &
-      Partial<Video> & { ownerId?: string; publishedAt?: number },
-    observation?: string,
-    unavailable = false,
-  ) {
+  rememberVideo(video: VideoInput, observation?: string, unavailable = false) {
+    const previous = this.state.videos;
+    const value = this.cacheVideo(video, observation, unavailable);
+    try { this.save(true); }
+    catch (error) { this.state.videos = previous; throw error; }
+    return structuredClone(value);
+  }
+  private cacheVideo(video: VideoInput, observation?: string, unavailable = false) {
     const old = this.state.videos.find((v) => v.aid === video.aid);
     const value: PublicVideo = {
       ...old,
@@ -313,8 +379,7 @@ export class SocialStore {
     this.state.videos = [...this.state.videos.filter((v) => v.aid !== video.aid), value].slice(
       -200,
     );
-    this.save(true);
-    return structuredClone(value);
+    return value;
   }
   publicComments() {
     return structuredClone(this.state.comments);
@@ -345,9 +410,7 @@ export class SocialStore {
     ].slice(-1000);
     this.save(true);
   }
-  rememberComments(input: unknown) {
-    if (!input || typeof input !== 'object') return;
-    const p = input as { root?: PublicComment; items?: PublicComment[] };
+  rememberComments(...pages: unknown[]) {
     const collected: PublicComment[] = [];
     const collect = (c: PublicComment) => {
       if (c && typeof c.text === 'string' && c.target?.parent)
@@ -364,8 +427,12 @@ export class SocialStore {
       collect(c);
       for (const child of c?.replies ?? []) collect(child);
     };
-    if (p.root) visit(p.root);
-    for (const c of p.items ?? []) visit(c);
+    for (const input of pages) {
+      if (!input || typeof input !== 'object') continue;
+      const p = input as { root?: PublicComment; items?: PublicComment[] };
+      if (p.root) visit(p.root);
+      for (const c of p.items ?? []) visit(c);
+    }
     if (!collected.length) return;
     const key = (c: PublicComment) => [c.target.type, c.target.oid, c.target.parent].join(':');
     const merged = new Map(this.state.comments.map((c) => [key(c), c]));
@@ -373,8 +440,10 @@ export class SocialStore {
       merged.delete(key(c));
       merged.set(key(c), c);
     }
+    const previous = this.state.comments;
     this.state.comments = [...merged.values()].slice(-1000);
-    this.save(true);
+    try { this.save(true); }
+    catch (error) { this.state.comments = previous; throw error; }
   }
   briefs() {
     return structuredClone(this.state.briefs);
@@ -410,8 +479,34 @@ export class SocialStore {
     this.state.roaming = this.state.roaming.slice(-100);
     this.save();
   }
+  // A direct reply may have used a work and floor instead of the focus inbox id.
+  // Derive the status from a confirmed receipt without rewriting old inbox records.
+  private inboxEntry(i: InboxItem): InboxItem {
+    if (i.status !== 'pending' || i.platform !== 'bilibili') return i;
+    // A persisted receipt can precede the inbox update (e.g. after a restart).
+    if (this.state.outbox.some(r => r.inboxId === i.id && isReplyReceipt(i, r)))
+      return { ...i, status: 'handled' };
+    if (this.hasBiliDraft(i.accountId, i.target))
+      return { ...i, status: 'handled', handling: { kind: 'skip', reason: '此楼已有本地草稿，未提交，不自动补发。' } };
+    if (i.notificationType !== 'focus-comment' ||
+        !i.authorId || !i.focusOwnerId || !i.target.parent || i.target.parent === '0') return i;
+    const answered = this.state.outbox.some(r => r.status === 'sent' && r.receiptId &&
+      r.platform === i.platform && r.accountId === i.accountId && r.focusOwnerId === i.focusOwnerId &&
+      r.recipientId === i.authorId && r.target.type === i.target.type && r.target.oid === i.target.oid &&
+      r.target.root === i.target.root && r.target.parent === i.target.parent);
+    return answered ? { ...i, status: 'handled' } : i;
+  }
   inbox() {
-    return structuredClone(this.state.inbox);
+    return structuredClone(this.state.inbox.map(i => this.inboxEntry(i)));
+  }
+  pendingInbox() {
+    const pending: InboxItem[] = [];
+    for (const item of this.state.inbox) {
+      if (item.status !== 'pending') continue;
+      const entry = this.inboxEntry(item);
+      if (entry.status === 'pending') pending.push(entry);
+    }
+    return structuredClone(pending);
   }
   mentionAttempts(accountId: string) {
     if (!accountId) return [];
@@ -433,15 +528,112 @@ export class SocialStore {
     }
     return texts.reverse();
   }
+  biliDrafts(accountId: string): BiliDraft[] {
+    return structuredClone((this.state.biliDrafts ?? []).filter(d => d.accountId === accountId)
+      .slice(-20).reverse().map(({accountId: _, ...draft}) => draft));
+  }
+  hasBiliDraft(accountId: string, t: CommentTarget) {
+    return this.state.biliDrafts?.some(d => d.accountId === accountId &&
+      d.target.type === t.type && d.target.oid === t.oid && d.target.root === t.root && d.target.parent === t.parent);
+  }
+  clearBiliLoginAlert() {
+    const login = this.state.biliNotices?.find(n => n.accountId === 'login');
+    if (!login) return;
+    // Keep the combined alert attached to its send after login. Don't notify again as a failed send.
+    const covered = this.state.outbox.find(r => r.platform === 'bilibili' &&
+      r.status === 'rejected' && r.id === login.source);
+    this.state.biliNotices = this.state.biliNotices!.filter(n => n !== login &&
+      !(covered && n.accountId === covered.accountId && n.kind === (covered.needsVerification ? 'verification' : 'failed')));
+    if (covered) this.state.biliNotices.push({ ...login, accountId: covered.accountId,
+      kind: covered.needsVerification ? 'verification' : 'failed' });
+    this.save();
+  }
+  // Called only by the trusted local QQ host. Never forward comments, website text, or credentials.
+  claimBiliNotice(accountId: string, verification = false, now = Date.now()) {
+    const rows = this.state.biliNotices ?? [];
+    let kind: BiliNoticeKind, source: string;
+    let reason: ReturnType<typeof biliFailureReason> | undefined;
+    if (verification) {
+      kind = 'verification';
+      const recent = this.state.outbox.slice().reverse().find(r => r.platform === 'bilibili');
+      const elapsed = now - Date.parse(recent?.rejectedAt ?? '');
+      source = recent?.status === 'rejected' && (recent.rejectionCode === -351 || recent.needsVerification)
+        && elapsed >= 0 && elapsed < BILI_LOGIN_NOTICE_WINDOW_MS ? recent.id :
+          rows.find(n => n.accountId === accountId && n.kind === kind)?.source ?? 'login';
+    } else {
+      let r: SendRecord | undefined;
+      for (let i = this.state.outbox.length - 1; i >= 0; --i) {
+        const candidate = this.state.outbox[i];
+        if (candidate.platform !== 'bilibili' || candidate.accountId !== accountId) continue;
+        if (candidate.status === 'sending') continue;
+        // A new receipt may still be awaiting its first guest read. Don't let it mask a confirmed issue.
+        if (candidate.status === 'sent' && (!candidate.visibility || candidate.visibility.status === 'unconfirmed') &&
+            now - Date.parse(candidate.createdAt) < 10 * 60000) continue;
+        r = candidate;
+        break;
+      }
+      if (!r) return;
+      const age = now - Date.parse(r.createdAt);
+      if (!(age >= 0 && age < 86400000)) return;
+      if (r.status === 'rejected' && r.rejectionCode === -351 && !r.needsVerification &&
+          now - Date.parse(r.rejectedAt ?? r.createdAt) < BILI_LOGIN_NOTICE_WINDOW_MS) return;
+      source = r.id;
+      // Receipt visibility belongs in the dashboard. Never reserve a QQ
+      // message for a visibility change, including a late recovery.
+      if (r.status === 'rejected') {
+        kind = r.needsVerification ? 'verification' : 'failed';
+        if (kind === 'failed') reason = biliFailureReason(r);
+      }
+      else if (r.status === 'unknown' && !r.receiptId) kind = 'unverified';
+      else return;
+    }
+    // An unknown receipt must not reset the suppression window for page failures.
+    const last = rows.find(n => n.accountId === accountId && n.kind === kind);
+    let attempt = 1;
+    if (last && ((!verification && last.source === source) || now - last.at < 86400000)) {
+      // A timeout or a crash after the reservation could have delivered the private message.
+      if (last.status !== 'failed' || last.at + 5 * 60000 > now || last.attempt >= 2) return;
+      attempt++;
+    }
+    const id = randomUUID();
+    this.state.biliNotices = [...rows.filter(n => n !== last).slice(-19),
+      { id, accountId, at: now, kind, source, attempt, status: 'claimed' }];
+    try { this.save(); } catch (error) { this.state.biliNotices = rows; throw error; }
+    return { id, kind, ...(reason ? { reason } : {}), ...(kind === 'verification' && source !== 'login' ? { refused: true } : {}) };
+  }
+  finishBiliNotice(id: string, status: BiliNoticeResult) {
+    const row = this.state.biliNotices?.find(n => n.id === id && n.status === 'claimed');
+    if (!row) return;
+    row.status = status;
+    try { this.save(); } catch (error) { row.status = 'claimed'; throw error; }
+  }
+  // Restrict the cooldown to explicit acknowledgements on this account.
+  visibilityHealth(accountId: string, now = Date.now()) {
+    let streak = 0;
+    for (let i = this.state.outbox.length - 1; i >= 0; --i) {
+      const r = this.state.outbox[i];
+      if (r.platform !== 'bilibili' || r.accountId !== accountId || r.status !== 'sent') continue;
+      const at = Date.parse(r.createdAt);
+      if (r.visibility?.status !== 'self-only' || !Number.isFinite(at) || at < now - 86400000) break;
+      streak++;
+    }
+    // Visibility belongs to a receipt. Older panels still read pauseUntil.
+    return { streak, pauseUntil: 0 };
+  }
   outbox() {
     return structuredClone(this.state.outbox);
+  }
+  unsettledSendCount() {
+    let count = 0;
+    for (const r of this.state.outbox) if (r.status === 'unknown' || r.status === 'sending') count++;
+    return count;
   }
   get recordsRevision() {
     return this.recordsVersion;
   }
   interactionCounts() {
     let pending = 0, sent = 0, unknown = 0, unconfirmed = 0;
-    for (const entry of this.state.inbox) if (activePlatforms.has(entry.platform ?? 'bilibili') && entry.status === 'pending') pending++;
+    for (const entry of this.state.inbox) if (activePlatforms.has(entry.platform ?? 'bilibili') && this.inboxEntry(entry).status === 'pending') pending++;
     for (const r of this.state.outbox) {
       if (!activePlatforms.has(r.platform ?? 'bilibili')) continue;
       if (r.status === 'sent') sent++;
@@ -458,7 +650,7 @@ export class SocialStore {
     for (const { id, account } of platforms) {
       if (!account) continue;
       const received = this.state.inbox.find(i => i.platform === id && i.accountId === account.id);
-      if (received) inbox.push(received);
+      if (received) inbox.push(this.inboxEntry(received));
       let comment: SendRecord | undefined, reply: SendRecord | undefined, visible: SendRecord | undefined;
       for (let i = this.state.outbox.length - 1; i >= 0; i--) {
         const r = this.state.outbox[i];
@@ -480,7 +672,8 @@ export class SocialStore {
     const targetKey = ({ type, oid, parent }: CommentTarget) => JSON.stringify([type, oid, parent]);
     const referenced = new Set<string>();
     const works = new Set<string>();
-    const inbox = this.state.inbox.filter(entry => activePlatforms.has(entry.platform ?? 'bilibili')).map((entry) => {
+    const inbox = this.state.inbox.filter(entry => activePlatforms.has(entry.platform ?? 'bilibili')).map((row) => {
+      const entry = this.inboxEntry(row);
       works.add(entry.target.oid);
       if (!compact) return entry;
       const { delivered, deliveredAt, ...shown } = entry;
@@ -490,7 +683,7 @@ export class SocialStore {
       works.add(record.target.oid);
       if (!compact || !record.preparation?.parent) referenced.add(targetKey(record.target));
       if (!compact) return record;
-      const { preparation, operationId, recipientId, platformState, ...shown } = record;
+      const { preparation, operationId, recipientId, ...shown } = record;
       if (!preparation) return shown;
       const { video, parent, judgment, ...note } = preparation;
       return {
@@ -513,7 +706,8 @@ export class SocialStore {
     return structuredClone({ inbox, outbox, videos, comments });
   }
   getInbox(id: string) {
-    return structuredClone(this.state.inbox.find((x) => x.id === id));
+    const entry = this.state.inbox.find((x) => x.id === id);
+    return entry && structuredClone(this.inboxEntry(entry));
   }
   getSend(id: string) {
     return structuredClone(this.state.outbox.find((x) => x.id === id) ?? this.archive.get(id));
@@ -576,6 +770,8 @@ export class SocialStore {
     this.archive.put(records);
     if (records.length) {
       const ids = new Set(records.map((r) => r.id));
+      // Preserve the derived status when the matching receipt leaves the recent list.
+      this.state.inbox = this.state.inbox.map(i => this.inboxEntry(i));
       this.state.outbox = this.state.outbox.filter((r) => !ids.has(r.id));
       this.state.version = 2;
       this.save(true);
@@ -583,6 +779,15 @@ export class SocialStore {
     return { archived: records.length, ...this.historyStatus() };
   }
 
+  skipReviewed(items: {id: string; reason: string}[]) {
+    const previous = this.state.inbox;
+    const reasons = new Map(items.map(item => [item.id, item.reason]));
+    this.state.inbox = previous.map(row => {
+      const reason = reasons.get(row.id);
+      return reason ? { ...row, status: 'handled', handling: { kind: 'skip', reason } } : row;
+    });
+    try { this.save(true); } catch (e) { this.state.inbox = previous; throw e; }
+  }
   addInbox(item: InboxItem) {
     if (this.state.inbox.some((x) => x.id === item.id)) return false;
     if (this.state.inbox.filter((x) => x.status === 'pending').length >= 2000)
@@ -618,7 +823,9 @@ export class SocialStore {
   updateSend(
     id: string,
     patch: Partial<
-      Pick<SendRecord, 'status' | 'receiptId' | 'detail' | 'platformState' | 'visibility' | 'visibilityFollowupAt'>
+      Pick<SendRecord, 'status' | 'receiptId' | 'detail' | 'transport' | 'needsVerification' | 'rejectionCode' | 'rejectedAt' | 'platformNotice' | 'platformState' | 'visibility' |
+        'acknowledgedAt' | 'visibilityImmediateResult' | 'visibilityFollowupResult' | 'visibilityLateResult' |
+        'visibilityInitialCheckAt' | 'visibilityFollowupAt' | 'visibilityLateCheckAt' | 'visibilityInconclusiveAt'>
     >,
   ) {
     const r = this.state.outbox.find((x) => x.id === id);
@@ -659,30 +866,35 @@ export class SocialStore {
   feed(key: string, sinceAt = Math.floor(Date.now() / 1000)) {
     if (!this.state.feeds[key]) {
       this.state.feeds[key] = { sinceAt };
-      this.save();
+      try { this.save(); }
+      catch (error) { delete this.state.feeds[key]; throw error; }
     }
     return structuredClone(this.state.feeds[key]);
   }
   checkpoint(key: string, cursor?: { id: string; time: number }, scannedAt?: number) {
     const f = this.state.feeds[key];
     if (!f) throw new Error('通知流未初始化');
-    f.cursor = cursor;
-    f.scanMaxAt = Math.max(f.sinceAt, f.scanMaxAt ?? 0, scannedAt ?? 0);
-    if (!cursor) {
-      f.sinceAt = f.scanMaxAt;
-      f.scanMaxAt = undefined;
-    }
-    this.save();
+    const max = Math.max(f.sinceAt, f.scanMaxAt ?? 0, scannedAt ?? 0);
+    const sinceAt = cursor ? f.sinceAt : max;
+    const scanMaxAt = cursor ? max : undefined;
+    if (f.sinceAt === sinceAt && f.scanMaxAt === scanMaxAt &&
+        f.cursor?.id === cursor?.id && f.cursor?.time === cursor?.time) return;
+    this.state.feeds[key] = cursor ? { sinceAt, cursor: { ...cursor }, scanMaxAt } : { sinceAt };
+    try { this.save(); }
+    catch (error) { this.state.feeds[key] = f; throw error; }
   }
   private save(recordsChanged = false) {
-    if (recordsChanged) this.recordsVersion = randomUUID();
     // Pending messages and all send keys survive compaction; old handled messages are presentation history.
     const handled = this.state.inbox.filter((x) => x.status === 'handled').slice(-1000);
-    this.state.inbox = [...handled, ...this.state.inbox.filter((x) => x.status === 'pending')];
+    const inbox = [...handled, ...this.state.inbox.filter((x) => x.status === 'pending')];
+    const revision = recordsChanged ? randomUUID() : this.recordsVersion;
     const temp = `${this.file}.${randomUUID()}.tmp`;
     try {
-      writeFileSync(temp, JSON.stringify(this.state), { mode: 0o600, flush: true });
-      renameSync(temp, this.file);
+      writeFileSync(temp, JSON.stringify({ ...this.state, inbox }), { mode: 0o600, flush: true });
+      // A Windows reader can briefly prevent replacement. Retry only the atomic rename.
+      retryBusy(() => renameSync(temp, this.file));
+      this.state.inbox = inbox;
+      this.recordsVersion = revision;
     } finally {
       if (existsSync(temp)) unlinkSync(temp);
     }

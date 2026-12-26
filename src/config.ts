@@ -155,7 +155,7 @@ export interface SocialMediaConfigSection {
   platforms: Record<string, SocialPlatformConfig>;
   publicAccounts?: Partial<Record<typeof POST_PLATFORMS[number], string>>;
   media: { ffmpegFile: string; maxFrames: number } & Partial<ResourceConfig>;
-  browser: { executableFile: string; background: boolean };
+  browser: { executableFile: string; background: boolean; officialWindow?: boolean | null };
   douyinIntake?: { mentions?: boolean; shares?: boolean; ownerChat?: boolean; ownerChatMode?: 'fast' | 'light' };
   douyinBrowser?: {
     executableFile: string;
@@ -257,7 +257,9 @@ export const SOCIALMEDIA_DEFAULTS: SocialMediaConfigSection = {
     },
   },
   media: { ffmpegFile: 'ffmpeg', maxFrames: 2, ...RESOURCE_DEFAULTS },
-  browser: { executableFile: '', background: true },
+  // Cortico merges defaults into older settings before the deployment directory is known.
+  // Keep "not chosen yet" distinct from either explicit selection until the World mounts.
+  browser: { executableFile: '', background: true, officialWindow: null },
   douyinBrowser: {
     executableFile: '',
     background: true,
@@ -285,7 +287,7 @@ export const SOCIALMEDIA_CONFIG_GROUP: ConfigGroup = {
       },
       'worlds.socialmedia.douyinIntake.ownerChatMode': {
         type: 'string', title: '私信检查方式', enum: ['fast', 'light'], 'x-hot': true,
-        description: '快速模式每轮间隔约 12 秒，在活跃时段复用后台网页。节能模式间隔约 30 秒，按浏览器设置释放网页。只有核对到新消息才交给模型。',
+        description: '快速模式在活跃时段保留消息页，检测到变化会提前检查，另有约 12 秒的定时检查。节能模式约 30 秒一次。核对到主人新消息才交给模型。',
       },
       'worlds.socialmedia.douyinIntake.shares': {
         type: 'boolean', title: '接收主人抖音私信分享的视频（实验）',
@@ -518,7 +520,7 @@ export const SOCIALMEDIA_CONFIG_GROUP: ConfigGroup = {
       'worlds.socialmedia.douyinBrowser.releaseAfterTask': {
         type: 'boolean',
         title: '抖音任务结束立即释放浏览器',
-        description: '读取或回复结束后收回浏览器内存，保留登录。关闭可减少下次启动等待，浏览器会多驻留一段时间。',
+        description: '开启为节能模式，用完退出。关闭为均衡模式，连续操作复用浏览器，空闲 90 秒自动退出。快速私信另保留消息页，均保留登录。',
         'x-hot': true,
       },
       'worlds.socialmedia.douyinBrowser.compatibilityWindow': {
@@ -676,18 +678,24 @@ export const SOCIALMEDIA_CONFIG_GROUP: ConfigGroup = {
           'browser 使用官网评论框；api 是可选的接口实验路径。两者均可尝试主动@已绑定的特别关注。接口发评并非必然仅自己可见，但两种方式的受理都不保证公开；失败不自动切换或重发。',
         'x-hot': true,
       },
+      'worlds.socialmedia.browser.officialWindow': {
+        type: 'boolean',
+        title: 'B站官网窗口模式',
+        description: 'Windows 新装且检测到 Edge 时默认开启。旧版已有登录或浏览器资料时沿用原模式。开启后需在独立窗口登录，视频回复会显示窗口。切换时保留两边的资料。',
+        'x-hot': true,
+      },
       'worlds.socialmedia.browser.background': {
         type: 'boolean',
         title: '后台运行发评浏览器',
         description:
-          '默认不显示浏览器窗口；仍通过官方网页评论框发送。关闭后以最小化窗口运行，便于排查页面问题。',
+          '开启后默认隐藏浏览器，关闭后以最小化窗口运行。若启用官网窗口模式，检查评论框和发评仍会显示窗口。',
         'x-hot': true,
       },
       'worlds.socialmedia.browser.executableFile': {
         type: 'string',
         title: '网页发评浏览器程序',
         description:
-          '留空自动寻找本机Chrome或Edge。登录资料独立保存在本部署，不接触日常浏览器。无需开启远程调试或Browser World。',
+          'Windows 留空优先使用 Edge，找不到时使用 Chrome。手动填写的路径优先。登录资料保存在本部署，不接触日常浏览器。',
         'x-hot': true,
       },
       'worlds.socialmedia.platforms.bilibili.posting.minIntervalSec': {

@@ -174,6 +174,18 @@ it('reads preferences on each prepare without sending other rules or changing th
   expect((await prepare()).advice).toEqual([]);
   expect(x.posts()).toBe(0);
 });
+it('distinguishes a repeated pause and laugh from an intentional one-off aside', () => {
+  const history = ['下雨——带伞（笑）','下雪——滑冰（笑）','出门——左转（笑）','灯灭——停电','开门——有风'];
+  const draft = '起飞——落地（笑）';
+  expect(suggest(history, draft, on)).toContain('破折号');
+  expect(suggest(history, undefined, on)).toContain('（笑）');
+  expect(suggest(history, draft, {...on,deFishDisabled:['aside']})).not.toContain('笑');
+  expect(suggest(history, draft, {...on,deFishDisabled:['structure']})).not.toContain('破折号');
+  expect(suggest(history, '我来啦', on)).toBe('');
+  expect(suggest(history.slice(-2), draft, on)).toBe('');
+  expect(suggest(history, '原版能用（Java版）', on)).toBe('');
+  expect(draftingHint(history, on, '下雨了').length).toBeLessThan(90);
+});
 it('keeps normal gestures, factual parentheses, literal grids and real questions', () => {
   const same = ['甲（点头）','乙（点头）','丙（点头）'];
   expect(styleReminder(same,'好（点头）')).toContain('传神就留');

@@ -48,6 +48,8 @@ describe.skipIf(!findBrowserExecutable())('Douyin real-browser offline boundarie
       embeddedGallery?: boolean;
       feed?: boolean;
       owner?: boolean;
+      ownerNote?: boolean;
+      emptyPanel?: 'api' | 'first';
       wrongVideo?: boolean;
       wrongText?: boolean;
       twice?: boolean;
@@ -169,6 +171,8 @@ describe.skipIf(!findBrowserExecutable())('Douyin real-browser offline boundarie
                 },
               }),
             });
+          if (path === '/aweme/v1/web/comment/list/' && options.emptyPanel === 'api')
+            return route.fulfill({ json: { status_code: 0, has_more: 0, total: 0, comments: [] } });
           if (path === '/aweme/v1/web/comment/list/')
             return route.fulfill({
               contentType: 'application/json',
@@ -213,6 +217,20 @@ describe.skipIf(!findBrowserExecutable())('Douyin real-browser offline boundarie
               body: '{"status_code":0,"comment":{"cid":7697799441646256820}}',
             });
           }
+          if (options.emptyPanel && path === '/jingxuan')
+            return route.fulfill({
+              contentType: 'text/html; charset=utf-8',
+              body: '<section data-e2e-vid="' + id + '"><button data-e2e="feed-comment-icon" onclick="this.remove()">' +
+                (options.emptyPanel === 'first' ? '抢首评' : '评论') + '</button></section>' +
+                (options.emptyPanel === 'api' ? '<script>fetch("/aweme/v1/web/comment/list/?aweme_id=' + id + '")</script>' : ''),
+            });
+          if (options.ownerNote && path.startsWith('/user/MS4w'))
+            return route.fulfill({
+              contentType: 'text/html; charset=utf-8',
+              body: '<link rel="canonical" href="https://www.douyin.com' + path + '"><h1>主人</h1>' +
+                '<a data-e2e="user-post-item" href="/note/' + id + '?from=post" title="主人图文">主人图文</a>' +
+                '<aside><a href="/note/123" title="其他推荐">其他推荐</a></aside>',
+            });
           if (options.needsRefresh && path === '/jingxuan' && ++pageLoads === 1)
             return route.fulfill({
               contentType: 'text/html; charset=utf-8',
@@ -340,6 +358,71 @@ describe.skipIf(!findBrowserExecutable())('Douyin real-browser offline boundarie
       },
     };
   }
+  it('wakes a bound chat once on a new row and ignores unrelated mutations', async () => {
+    const page = await browser.newPage({ offline: true });
+    const f = await fixture();
+    try {
+      await page.setContent('<div><section><div class="messageMessageBoxmessageBox">1</div></section></div>');
+      const wake = vi.fn();
+      Object.assign(f.adapter, { chatPage: page, keepOwnerChatWarm: () => true, onOwnerChange: wake });
+      (f.adapter as any).watchOwner(page);
+      await page.evaluate(() => document.querySelector('section')!.append(document.createElement('b')));
+      await page.waitForTimeout(100);
+      expect(wake).not.toHaveBeenCalled();
+      await page.evaluate(() => document.querySelector('section')!.append(document.querySelector('section > div')!.cloneNode(true)));
+      await vi.waitFor(() => expect(wake).toHaveBeenCalledTimes(1));
+      expect(wake).toHaveBeenCalledWith();
+    } finally { await page.close(); await f.cleanup(); }
+  });
+  it.each([true, false])('keeps chat responsive when a slow comment tab times out (release=%s)', async releaseAfterTask => {
+    const f = await fixture({ releaseAfterTask, thread: true });
+    const cancel = new AbortController();
+    const adapter = f.adapter as any;
+    let main: import('playwright-core').Page | undefined;
+    let release!: () => void;
+    const hold = new Promise<void>(resolve => { release = resolve; });
+    vi.spyOn(adapter, 'commentArea').mockImplementation(async (...args: unknown[]) => {
+      main = args[0] as import('playwright-core').Page;
+      await main.waitForEvent('close');
+    });
+    const read = f.adapter.comments(target, 1, cancel.signal).catch(error => error.message);
+    const chat = adapter.visit('主人私信', 4, 'https://www.douyin.com/jingxuan',
+      async (tab: import('playwright-core').Page) => {
+        await hold;
+        return !tab.isClosed() && tab !== main && tab.context() === main?.context();
+      }, undefined, false, 8000, 'chat').catch((err: Error) => err.message);
+    try {
+      await vi.waitFor(() => {
+        expect(main).toBeTruthy();
+        expect(f.adapter.activity().concurrent?.label).toBe('主人私信');
+        expect((adapter.chatPage as import('playwright-core').Page)?.url()).toContain('/jingxuan');
+      }, { timeout: 4000 });
+      expect(chromium.launchPersistentContext).toHaveBeenCalledTimes(1);
+      cancel.abort(new DOMException('deadline', 'TimeoutError'));
+      expect(await read).toContain('上游等待上限');
+      release();
+      expect(await chat).toBe(true);
+      expect(f.adapter.activity().recent.map(x => x.ok).sort()).toEqual([false, true]);
+      expect(!!f.current()).toBe(!releaseAfterTask);
+      expect(f.accepted()).toBe(0);
+    } finally { cancel.abort(); release(); await Promise.allSettled([chat, read]); await f.cleanup(); }
+  });
+  it('reuses one browser for consecutive reads and keeps only timings', async () => {
+    const f = await fixture({ releaseAfterTask: false, thread: true });
+    try {
+      await f.adapter.comments(target);
+      const ctx = f.current();
+      expect(ctx).toBeTruthy();
+      await f.adapter.comments(target);
+      expect(f.current()).toBe(ctx);
+      expect(ctx!.pages()).toHaveLength(1);
+      const status = f.adapter.activity();
+      expect(status.recent.map(r => r.reused)).toEqual([true, false]);
+      expect(status.recent.every(r => r.ok && r.label === '读取评论')).toBe(true);
+      expect(JSON.stringify(status)).not.toContain(id);
+      expect(f.accepted()).toBe(0);
+    } finally { await f.cleanup(); }
+  });
   it('never relabels another feed panel, response or cursor as comments on the requested gallery', async () => {
     const f = await fixture({ mixedComments: true, gallery: true });
     try {
@@ -834,10 +917,46 @@ describe.skipIf(!findBrowserExecutable())('Douyin real-browser offline boundarie
       await f.cleanup();
     }
   });
+  it.each(['api','first'] as const)('finishes first-page empty comment reads without a reload (%s)', async emptyPanel => {
+    const f = await fixture({ emptyPanel });
+    try {
+      const result = await f.adapter.comments(target, 1, AbortSignal.timeout(8000));
+      expect(result.items).toEqual([]);
+      expect(result.reason).toContain(emptyPanel === 'api' ? '空评论列表' : '抢首评');
+      expect(f.navigations.filter(url => url.includes('modal_id='))).toHaveLength(1);
+      expect(await f.current()!.pages()[0].locator('[data-e2e="feed-comment-icon"]').count()).toBe(1);
+      expect(f.accepted()).toBe(0);
+    } finally { await f.cleanup(); }
+  });
+  it('reads a scoped creator note without waiting for unrelated pending response bodies', async () => {
+    const f = await fixture({ ownerNote: true });
+    const adapter = f.adapter as any;
+    let release!: () => void;
+    const pending = new Promise<void>(resolve => { release = resolve; });
+    const dismiss = adapter.dismiss.bind(adapter);
+    vi.spyOn(adapter, 'dismiss').mockImplementation(async (...args: unknown[]) => {
+      const p = args[0] as import('playwright-core').Page;
+      await dismiss(p);
+      const data = adapter.pageData.get(p);
+      data.pending.add(pending);
+      await p.evaluate(() => {
+        const a = document.querySelector('a')!;
+        a.remove();
+        setTimeout(() => document.body.append(a), 300);
+      });
+    });
+    try {
+      const result = await f.adapter.creatorVideos('MS4wLjABAAAAtest_owner_identity', 12, AbortSignal.timeout(8000));
+      expect(result.items.map(i => i.url)).toEqual(['https://www.douyin.com/note/' + id]);
+      expect(f.accepted()).toBe(0);
+    } finally { release(); await f.cleanup(); }
+  });
   it('reads only works from the exact canonical creator page', async () => {
     const f = await fixture({ owner: true });
     try {
+      const settle = vi.spyOn(f.adapter as any, 'settle');
       const result = await f.adapter.creatorVideos('MS4wLjABAAAAtest_owner_identity', 12);
+      expect(settle.mock.calls.at(-1)?.[3]).toBe(15000);
       expect(result.items).toHaveLength(1);
       expect(result.items[0]).toMatchObject({
         aid: id,
@@ -1032,6 +1151,35 @@ describe.skipIf(!findBrowserExecutable())('Douyin real-browser offline boundarie
       expect(f.accepted()).toBe(0);
     } finally { await f.cleanup(); }
   }, 18000);
+  it('reserves one owner notice across retries and restarts until a successful read clears the challenge', async () => {
+    let saved: DouyinVerificationCheckpoint | undefined;
+    const options = { verification: true, feed: true,
+      checkpoint: { load: () => saved, save: (v?: DouyinVerificationCheckpoint) => { saved = v; } } };
+    const first = await fixture(options);
+    try {
+      expect(first.adapter.claimVerificationNotice()).toBe(false);
+      await expect(first.adapter.nextVideo([])).rejects.toThrow('人工验证');
+      expect(first.adapter.claimVerificationNotice(true)).toBe(true);
+      expect(first.adapter.claimVerificationNotice(true)).toBe(true);
+      expect(first.adapter.claimVerificationNotice()).toBe(true);
+      expect(first.adapter.claimVerificationNotice()).toBe(false);
+    } finally { await first.cleanup(); }
+    const f = await fixture(options);
+    try {
+      f.adapter.reset();
+      expect(f.adapter.claimVerificationNotice()).toBe(false);
+      f.adapter.resumeVerificationChecks();
+      await expect(f.adapter.nextVideo([])).rejects.toThrow('人工验证');
+      expect(f.adapter.claimVerificationNotice()).toBe(false);
+      options.verification = false;
+      f.adapter.resumeVerificationChecks();
+      await f.adapter.nextVideo([]);
+      expect(saved).toBeUndefined();
+      options.verification = true;
+      await expect(f.adapter.video(id)).rejects.toThrow('人工验证');
+      expect(f.adapter.claimVerificationNotice()).toBe(true);
+    } finally { await f.cleanup(); }
+  }, 20000);
   it('keeps a blocked search paused across a restart and opens only its original page for the user', async () => {
     let saved: DouyinVerificationCheckpoint | undefined;
     const checkpoint = { load: () => saved, save: (value?: DouyinVerificationCheckpoint) => { saved = value; } };

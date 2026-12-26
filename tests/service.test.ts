@@ -1,11 +1,11 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { SocialService } from '../src/service.ts';
 import { SocialStore } from '../src/store.ts';
 import { SOCIALMEDIA_DEFAULTS } from '../src/config.ts';
-import { PlatformError, type CommentTarget, type SocialPlatform } from '../src/platform.ts';
+import { describeDelivery, PlatformError, type CommentTarget, type SocialPlatform } from '../src/platform.ts';
 import { normalizeTarget } from '../src/platforms/bilibili.ts';
 const dirs: string[] = [];
 afterEach(() => {
@@ -47,6 +47,160 @@ function setup() {
 }
 const target = { oid: '99', type: 1, root: '100', parent: '101' };
 describe('social service', () => {
+  it('pauses both notification lanes after lost login and resumes after confirmation', async () => {
+    const { s, adapter } = setup();
+    const read = vi.fn().mockRejectedValueOnce(new PlatformError('登录失效', 'auth', -101))
+      .mockResolvedValue({ items: [], done: true });
+    adapter.notifications = read;
+    await s.poll();
+    expect(s.biliNeedsLogin).toBe(true);
+    await s.poll();
+    expect(read).toHaveBeenCalledTimes(1);
+    await s.connect('bilibili');
+    expect(s.biliNeedsLogin).toBe(false);
+    await s.poll(undefined, true);
+    expect(read).toHaveBeenCalledTimes(3);
+  });
+  it('coalesces -351 and -101 into one QQ alert across login and restart without reposting', async () => {
+    const { s, store, adapter, dir } = setup();
+    await s.connect('bilibili');
+    const send = vi.fn().mockRejectedValue(new PlatformError('未获准', 'rejected', -351));
+    adapter.send = send;
+    adapter.account = vi.fn().mockRejectedValueOnce(new PlatformError('请登录', 'auth', -101))
+      .mockResolvedValue({ id: '42', name: '测试' });
+    const input = { platform:'bilibili', requestId:'once', target, text:'你好' };
+    const r = await s.publish(input);
+    expect(r).toMatchObject({status:'rejected',rejectionCode:-351});
+    expect(s.biliNeedsLogin).toBe(true);
+    const alert = store.claimBiliNotice('login',true)!;
+    expect(alert).toMatchObject({kind:'verification',refused:true});
+    store.finishBiliNotice(alert.id, 'sent');
+    expect(store.claimBiliNotice('login',true)).toBeUndefined();
+    await s.connect('bilibili');
+    expect(new SocialStore(dir).claimBiliNotice('42',false,Date.now()+121000)).toBeUndefined();
+    expect(store.claimBiliNotice('login',true,Date.now()+300000)?.refused).toBeUndefined();
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+  it('combines a refusal with login loss first detected on the next poll 98 seconds later', async () => {
+    const { s, store, adapter, dir } = setup();
+    await s.connect('bilibili');
+    const send = vi.fn().mockRejectedValue(new PlatformError('未获准', 'rejected', -351));
+    adapter.send = send;
+    const result = await s.publish({ platform:'bilibili', requestId:'delayed', target, text:'你好' });
+    const at = Date.parse(result.rejectedAt!);
+    expect(s.biliNeedsLogin).toBe(false);
+    expect(store.claimBiliNotice('42',false,at+37000)).toBeUndefined();
+    adapter.notifications = vi.fn().mockRejectedValueOnce(new PlatformError('登录失效', 'auth', -101));
+    await s.poll();
+    expect(s.biliNeedsLogin).toBe(true);
+    const alert = store.claimBiliNotice('login',true,at+98000)!;
+    expect(alert).toMatchObject({kind:'verification',refused:true});
+    store.finishBiliNotice(alert.id,'sent');
+    expect(store.claimBiliNotice('login',true,at+123000)).toBeUndefined();
+    await s.connect('bilibili');
+    expect(new SocialStore(dir).claimBiliNotice('42',false,at+130000)).toBeUndefined();
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+  it('times the coalescing window from rejection and still reports a standalone refusal', () => {
+    const { store } = setup();
+    store.reserve({id:'slow',platform:'bilibili',accountId:'42',target,text:'你好'});
+    const at = Date.now()+37000;
+    store.updateSend('slow',{status:'rejected',rejectionCode:-351,rejectedAt:new Date(at).toISOString()});
+    expect(store.claimBiliNotice('42',false,at+8000)).toBeUndefined();
+    expect(store.claimBiliNotice('42',false,at+119999)).toBeUndefined();
+    const failure = store.claimBiliNotice('42',false,at+120000)!;
+    expect(failure.kind).toBe('failed');
+    store.finishBiliNotice(failure.id,'sent');
+    expect(store.claimBiliNotice('login',true,at+121000)).toMatchObject({kind:'verification'});
+  });
+  it('does not delay other rejections for a Bilibili login check', () => {
+    const { store } = setup();
+    store.reserve({id:'unrelated',platform:'bilibili',accountId:'42',target,text:'你好'});
+    store.updateSend('unrelated',{status:'rejected',rejectionCode:12002,rejectedAt:new Date().toISOString()});
+    expect(store.claimBiliNotice('42')?.kind).toBe('failed');
+  });
+  it('counts a direct floor response as handled only with an exact focus receipt', () => {
+    const { store, dir, sends } = setup();
+    const item = { id:'focus-1', platform:'bilibili', accountId:'42', authorId:'7', author:'访客',
+      text:'上限是319', target, occurredAt:123, status:'pending' as const, focusOwnerId:'88',
+      notificationType:'focus-comment' as const };
+    store.addInbox(item);
+    store.addInbox({ ...item, id:'other', target:{ ...target, parent:'102' } });
+    const row = { platform:'bilibili', accountId:'42', recipientId:'7', focusOwnerId:'88', target, text:'对' };
+    for (const [n, patch] of [{accountId:'43'}, {recipientId:'8'}, {focusOwnerId:'99'},
+        {target:{...target,root:'77'}}, {target:{...target,oid:'77'}}].entries()) {
+      store.reserve({...row,...patch,id:'other-'+n});
+      store.updateSend('other-'+n, {status:'sent',receiptId:'123'+n});
+    }
+    store.reserve({...row,id:'explicit-floor'});
+    store.updateSend('explicit-floor',{status:'unknown'});
+    expect(store.interactionCounts().pending).toBe(2);
+    store.updateSend('explicit-floor',{status:'sent',receiptId:'777',
+      visibility:{status:'self-only',checkedAt:new Date().toISOString(),detail:'17'}});
+    const reopened = new SocialStore(dir);
+    expect(reopened.interactionCounts().pending).toBe(1);
+    expect(reopened.getInbox('focus-1')?.status).toBe('handled');
+    expect(reopened.getInbox('other')?.status).toBe('pending');
+    expect(reopened.timelineRecords(true).inbox.find(i=>i.id==='focus-1')?.status).toBe('handled');
+    expect(sends()).toBe(0);
+  });
+  it('checks every reviewed item before persisting a single batch of skips', () => {
+    const { s, store, dir, sends } = setup();
+    for (const id of ['aa','bb','cc']) store.addInbox({
+      id, platform:'bilibili', accountId:'42', authorId:'1', author:'访客', text:'测试',
+      target: { ...target, parent:id, oid:id === 'cc' ? '888' : '99' },
+      occurredAt:123, status:'pending', delivered:true, focusOwnerId:'88', notificationType:'focus-comment',
+    });
+    const skip = (id: string) => ({id, reason:'已看过 ' + id});
+    expect(() => s.skipReviewed([skip('aa'),skip('cc')])).toThrow();
+    expect(() => s.skipReviewed([skip('aa'),skip('aa')])).toThrow();
+    expect(store.getInbox('aa')?.status).toBe('pending');
+    expect(s.skipReviewed([skip('aa'),skip('bb')]).skipped).toBe(2);
+    const read = new SocialStore(dir);
+    expect(read.getInbox('bb')?.handling?.reason).toBe('已看过 bb');
+    expect(read.getInbox('cc')?.status).toBe('pending');
+    expect(sends()).toBe(0);
+  });
+  it.each([3, 5, 18])('keeps ordinary notifications and fresh replies enabled after %i self-only receipts', async count => {
+    const { store, s, sends, cfg } = setup();
+    await s.connect('bilibili');
+    for (let n = 1; n <= count; n++) {
+      const id = 'receipt' + n;
+      store.reserve({ id, platform:'bilibili', accountId:'42', target:{...target,oid:String(70+n)}, text:'已发送' });
+      store.updateSend(id,{ status:'sent', visibility:{status:'self-only',detail:'state 17',checkedAt:new Date().toISOString()} });
+    }
+    expect(store.visibilityHealth('42')).toEqual({streak:count,pauseUntil:0});
+    store.addInbox({id:'new', platform:'bilibili',accountId:'42',author:'路人',authorId:'7',
+      text:'这是红石吗',target,occurredAt:Date.now()/1000,status:'pending',notificationType:'reply'});
+    expect(s.pendingReplies().map(i=>i.id)).toEqual(['new']);
+    const input = {platform:'bilibili',inboxId:'new',text:'这块红石藏得真好'};
+    cfg.platforms.bilibili.posting.minIntervalSec = 30;
+    await expect(s.publish(input)).rejects.toThrow('距离上次发送不足');
+    cfg.platforms.bilibili.posting.minIntervalSec = 0;
+    await expect(s.publish(input)).resolves.toMatchObject({status:'sent',receiptId:'567'});
+    expect(store.biliDrafts('42')).toHaveLength(0);
+    expect(sends()).toBe(1);
+  });
+  it('reports a sustained same-account streak without scheduling a pause', () => {
+    const { store, sends } = setup();
+    const start = Date.now();
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      for (let i = 0; i < 5; i++) {
+        vi.setSystemTime(start + i * 43 * 60000);
+        const id = 'slow-' + i;
+        store.reserve({ id, platform:'bilibili', accountId:'42', target, text:'发言' });
+        store.updateSend(id, {status:'sent', platformState:0, visibility:{status:'self-only', platformState:17, detail:'17', checkedAt:new Date().toISOString()}});
+      }
+      expect(store.visibilityHealth('42')).toEqual({streak:5, pauseUntil:0});
+      expect(store.timelineRecords(true, true).outbox[0]).toMatchObject({platformState:0, visibility:{platformState:17}});
+      expect(store.visibilityHealth('43').streak).toBe(0);
+      expect(store.visibilityHealth('42', Date.now()+86400001).streak).toBe(0);
+      store.updateSend('slow-3', {visibility:{status:'public', detail:'访客可见', checkedAt:new Date().toISOString()}});
+      expect(store.visibilityHealth('42')).toEqual({streak:1, pauseUntil:0});
+      expect(sends()).toBe(0);
+    } finally { vi.useRealTimers(); }
+  });
   it('requires separate permission and a verified owner for a Xiaohongshu standalone comment', async () => {
     const { cfg, store, adapter: base, sends } = setup();
     const settings = cfg.platforms.xiaohongshu;
@@ -208,6 +362,23 @@ describe('social service', () => {
     expect(x.sends()).toBe(0);
     expect(x.store.outbox()).toHaveLength(0);
   });
+  it('checks the original thread before announcing a lost response and never resends', async () => {
+    const x=setup();
+    await x.s.connect('bilibili');
+    const send=x.adapter.send=vi.fn().mockRejectedValue(new PlatformError('missing receipt','network'));
+    x.adapter.findOwnComment=async (t,text,account,_,at)=>{
+      expect([t,text,account,at]).toEqual([target,'你好','42',x.store.outbox()[0].createdAt]);
+      expect(x.store.claimBiliNotice('42')).toBeUndefined();
+      return '567';
+    };
+    x.adapter.checkVisibility=async()=>({status:'self-only',guestCheck:'absent',platformState:17,
+      detail:'仅本人',checkedAt:new Date().toISOString()});
+    const input={platform:'bilibili',requestId:'missing-post',text:'你好',target};
+    expect(await x.s.publish(input)).toMatchObject({status:'sent',receiptId:'567',visibility:{status:'self-only'}});
+    expect(x.store.claimBiliNotice('42')).toBeUndefined();
+    await x.s.publish(input);
+    expect(send).toHaveBeenCalledTimes(1);
+  });
   it('marks ambiguous failures unknown without silently retrying', async () => {
     const x = setup();
     await x.s.connect('bilibili');
@@ -335,7 +506,7 @@ describe('social service', () => {
     const x = setup();
     await x.s.connect('bilibili');
     let n = 0;
-    x.adapter.notifications = async (lane, _account, cursor) => {
+    x.adapter.notifications = async lane => {
       if (lane === 'at') return { items: [], done: true };
       n++;
       return {
@@ -461,6 +632,136 @@ it.each(['owner','missingFloor','other','unknown','platform','wrongFloor'] as co
 });
 
 describe('visibility receipts', () => {
+  it('sends a new owner reply once after earlier self-only comments and respects the posting switch', async () => {
+    const {s, store, cfg, sends, dir} = setup();
+    cfg.focus.enabled = true;
+    cfg.focus.account = '7';
+    cfg.focus.autoReplyNewComments = true;
+    await s.connect('bilibili');
+    for (let n = 0; n < 3; n++) {
+      const id = 'hidden' + n;
+      store.reserve({id, platform:'bilibili', accountId:'42', target:{...target,oid:String(80+n)}, text:'原话'});
+      store.updateSend(id,{status:'sent',receiptId:String(300+n),visibility:{
+        status:'self-only',platformState:17,detail:'仅自己可见',checkedAt:new Date().toISOString()}});
+    }
+    const inboxId = 'draft-1';
+    store.addInbox({id:inboxId, platform:'bilibili', accountId:'42', author:'路人', authorId:'7',
+      text:'这是红石吗', target, occurredAt:Date.now()/1000, status:'pending', focusOwnerId:'7',
+      notificationType:'focus-comment',ownerAutoReply:true});
+    expect(s.pendingReplies(true).map(i=>i.id)).toEqual([inboxId]);
+    const input = {inboxId,platform:'bilibili',text:'对，旁边还藏了个活塞'};
+    cfg.platforms.bilibili.posting.enabled = false;
+    await expect(s.publish(input)).rejects.toThrow('公开发布已关闭');
+    expect(store.biliDrafts('42')).toHaveLength(0);
+    cfg.platforms.bilibili.posting.enabled = true;
+    cfg.platforms.bilibili.posting.minIntervalSec = 0;
+    await expect(s.publish(input)).resolves.toMatchObject({status:'sent',receiptId:'567'});
+    expect(new SocialStore(dir).getInbox(inboxId)?.status).toBe('handled');
+    expect(store.biliDrafts('42')).toHaveLength(0);
+    await s.publish(input);
+    expect(sends()).toBe(1);
+  });
+  it('preserves historical drafts without replaying them', async () => {
+    const {cfg,adapter,store,dir,sends} = setup();
+    const inboxId = 'draft-1';
+    store.addInbox({id:inboxId,platform:'bilibili',accountId:'42',author:'路人',authorId:'7',
+      text:'这是红石吗',target,occurredAt:Date.now()/1000,status:'pending',notificationType:'reply'});
+    const file = join(dir, 'state.json');
+    const prior = JSON.parse(readFileSync(file, 'utf8'));
+    const input = {id:'held',accountId:'42',target,text:'对，旁边还藏了个活塞',original:'这是红石吗',createdAt:new Date().toISOString()};
+    writeFileSync(file, JSON.stringify({...prior,biliDrafts:[input]}));
+    const read = new SocialStore(dir);
+    const s = new SocialService(cfg,read,new Map([['bilibili',adapter]]));
+    await s.connect('bilibili');
+    expect(read.getInbox(inboxId)?.status).toBe('handled');
+    expect(read.biliDrafts('42')).toMatchObject([{text:input.text,target,original:'这是红石吗'}]);
+    expect(read.biliDrafts('43')).toHaveLength(0);
+    read.addInbox({ ...read.getInbox(inboxId)!, id:'duplicate', status:'pending', handling:undefined });
+    expect(read.getInbox('duplicate')?.status).toBe('handled');
+    expect(read.outbox()).toHaveLength(0);
+    await expect(s.publish({platform:'bilibili',text:'新的内容',target,requestId:'new'})).rejects.toThrow('已有本地草稿');
+    expect(sends()).toBe(0);
+  });
+  it('keeps comment receipts and all later visibility changes on the dashboard across restarts', () => {
+    const {store, dir} = setup();
+    const source = {platform:'bilibili',accountId:'42',target,text:'不转给 QQ 的内容'};
+    const hidden = {status:'self-only' as const,checkedAt:new Date().toISOString(),detail:'17'};
+    store.reserve({...source,id:'one'});
+    store.updateSend('one',{status:'sent',receiptId:'123',visibility:hidden});
+    expect(store.claimBiliNotice('42')).toBeUndefined();
+    expect(new SocialStore(dir).claimBiliNotice('42')).toBeUndefined();
+    expect(store.claimBiliNotice('43')).toBeUndefined();
+    expect(store.getSend('one')).toMatchObject({receiptId:'123',visibility:hidden});
+    store.reserve({...source,id:'two'});
+    store.updateSend('two',{status:'sent',receiptId:'124',visibility:hidden});
+    expect(store.claimBiliNotice('42')).toBeUndefined();
+    store.updateSend('two',{visibility:{...hidden,status:'unconfirmed',guestCheck:'inconclusive'}});
+    expect(store.claimBiliNotice('42')).toBeUndefined();
+    expect(store.claimBiliNotice('42',false,Date.now()+11*60000)).toBeUndefined();
+    store.updateSend('two',{visibility:{...hidden,status:'public',guestCheck:'visible'}});
+    expect(store.claimBiliNotice('42')).toBeUndefined();
+    const later = Date.now() + 6 * 60000;
+    expect(store.claimBiliNotice('42',false,later)).toBeUndefined();
+    store.updateSend('two',{visibility:{...hidden,status:'public',guestCheck:'visible',checkedAt:new Date(later).toISOString()}});
+    expect(store.claimBiliNotice('42',false,later)).toBeUndefined();
+    expect(new SocialStore(dir).getSend('two')).toMatchObject({receiptId:'124',visibility:{status:'public'}});
+    expect(store.claimBiliNotice('42')).toBeUndefined();
+    store.reserve({...source,id:'three'});
+    store.updateSend('three',{status:'sent',receiptId:'125',visibility:{...hidden,status:'public',guestCheck:'visible'}});
+    expect(store.claimBiliNotice('42')).toBeUndefined();
+    store.updateSend('three',{visibility:hidden});
+    expect(store.claimBiliNotice('42')).toBeUndefined();
+    store.reserve({...source,id:'failure'});
+    store.updateSend('failure',{status:'rejected'});
+    expect(store.claimBiliNotice('42')).toMatchObject({kind:'failed'});
+    expect(new SocialStore(dir).claimBiliNotice('42')).toBeUndefined();
+  });
+  it('keeps failure and uncertainty separate across restarts without sharing page text', () => {
+    const {store,dir}=setup();
+    const source={platform:'bilibili',accountId:'42',target,text:'private draft'};
+    store.reserve({...source,id:'first'});
+    store.updateSend('first',{status:'rejected',detail:'浏览器启动与网页登录核验未完成 secret'});
+    const first=store.claimBiliNotice('42')!;
+    expect(first).toMatchObject({kind:'failed',reason:'page'});
+    expect(JSON.stringify(first)).not.toMatch(/secret|draft/);
+    store.finishBiliNotice(first.id,'sent');
+    store.reserve({...source,id:'second'});
+    store.updateSend('second',{status:'unknown'});
+    const second=store.claimBiliNotice('42')!;
+    expect(second.kind).toBe('unverified');
+    store.finishBiliNotice(second.id,'sent');
+    store.reserve({...source,id:'third'});
+    store.updateSend('third',{status:'rejected',detail:'评论区占位已出现'});
+    expect(new SocialStore(dir).claimBiliNotice('42')).toBeUndefined();
+  });
+  it('does not replay ambiguous QQ delivery and allows only one delayed retry after definite rejection', () => {
+    const {store} = setup();
+    const at = Date.now();
+    const auth = store.claimBiliNotice('login',true,at)!;
+    expect(auth.kind).toBe('verification');
+    store.finishBiliNotice(auth.id,'failed');
+    expect(store.claimBiliNotice('login',true,at+299999)).toBeUndefined();
+    const retry = store.claimBiliNotice('login',true,at+300000)!;
+    store.finishBiliNotice(retry.id,'failed');
+    expect(store.claimBiliNotice('login',true,at+600000)).toBeUndefined();
+    store.reserve({id:'uncertain',platform:'bilibili',accountId:'42',target,text:'你好'});
+    store.updateSend('uncertain',{status:'unknown'});
+    const alert = store.claimBiliNotice('42')!;
+    expect(alert.kind).toBe('unverified');
+    store.finishBiliNotice(alert.id,'unknown');
+    expect(store.claimBiliNotice('42',false,at+600000)).toBeUndefined();
+  });
+  it('does not hide a confirmed problem under a new, unchecked receipt', () => {
+    const {store} = setup();
+    const source = {platform:'bilibili',accountId:'42',target,text:'你好'};
+    store.reserve({...source,id:'a'});
+    store.updateSend('a',{status:'rejected',needsVerification:true});
+    store.reserve({...source,id:'b'});
+    store.updateSend('b',{status:'sent',receiptId:'201',platformNotice:'审核中'});
+    expect(store.claimBiliNotice('42')?.kind).toBe('verification');
+    expect(store.timelineRecords(true,true).outbox[0].platformNotice).toBe('审核中');
+    expect(store.claimBiliNotice('42',false,Date.now()+601000)).toBeUndefined();
+  });
   it('keeps a successful POST sent even when the public verification fails, without reposting', async () => {
     const x = setup();
     x.adapter.checkVisibility = async () => {
@@ -474,9 +775,29 @@ describe('visibility receipts', () => {
     await x.s.publish(input);
     expect(x.sends()).toBe(1);
   });
+  it('reports a complete guest miss separately from a failed read without claiming a publication', async () => {
+    const x = setup();
+    x.adapter.checkVisibility = async () => ({
+      status: 'unconfirmed', guestCheck: 'absent', checkedAt: new Date().toISOString(), detail: '访客未见',
+    });
+    const r = await x.s.publish({ platform: 'bilibili', requestId: 'guest-miss', text: '你好', target });
+    expect(describeDelivery(r)).toMatchObject({
+      state: 'accepted', summary: expect.stringContaining('访客查完列表没找到'),
+    });
+    x.adapter.checkVisibility = async () => { throw Error('timeout'); };
+    expect(describeDelivery(await x.s.verify(r.id))).toMatchObject({
+      state: 'accepted', summary: expect.stringContaining('复查未能确认'),
+    });
+    expect(x.sends()).toBe(1);
+  });
   it('saves self-only feedback and can recheck it without another send', async () => {
     const x = setup();
-    x.adapter.send = async () => ({ receiptId: '567', platformState: 17 });
+    const rootTarget = { ...target, parent: target.root };
+    x.store.rememberComment({ id: target.root, authorId:'7', author:'访客', text:'你好', target:rootTarget });
+    x.adapter.send = async () => ({
+      receiptId: '567', platformState: 17, replyCheck: 'matched', transport: 'browser',
+      edgeReview: { entry: 'BV', empty: true, isolated: true },
+    });
     x.adapter.checkVisibility = async () => ({
       status: 'self-only',
       checkedAt: new Date().toISOString(),
@@ -487,17 +808,22 @@ describe('visibility receipts', () => {
       platform: 'bilibili',
       requestId: 'hidden',
       text: '你好',
-      target,
+      target: rootTarget,
     });
     expect(r.status).toBe('sent');
     expect(r.platformState).toBe(17);
+    expect(r.detail).toContain('账号、楼层和正文一致');
+    expect(r.detail).toContain('Edge B站专用目录 · BV 入口 · 开页前核对空楼，预览后复核');
+    expect(new SocialStore(x.dir).getSend(r.id)?.detail).toBe(r.detail);
     expect(r.visibility?.status).toBe('self-only');
     x.adapter.checkVisibility = async () => ({
       status: 'public',
       checkedAt: new Date().toISOString(),
       detail: '访客可见',
     });
-    expect((await x.s.verify(r.id)).visibility?.status).toBe('public');
+    const rechecked = await x.s.verify(r.id);
+    expect(rechecked.visibility?.status).toBe('public');
+    expect(rechecked.detail).toBe(r.detail);
     expect(new SocialStore(x.dir).outbox()[0].visibility?.status).toBe('public');
   });
   it('does not verify a previous account using the current login', async () => {
@@ -512,6 +838,75 @@ describe('visibility receipts', () => {
     x.adapter.account = async () => ({ id: 'other', name: '其他账号' });
     await expect(x.s.verify(r.id)).rejects.toThrow(/其他账号/);
   });
+});
+
+it.each(['self-only', 'public', 'unconfirmed'] as const)(
+  'reads an initially absent reply once early (%s) without delaying the five-minute read', async status => {
+    const x = setup();
+    const r = await x.s.publish({ platform: 'bilibili', requestId: 'early-absence', text: '你好', target });
+    const first = Date.parse(r.createdAt) + 35000;
+    x.store.updateSend(r.id, { acknowledgedAt: new Date(first).toISOString(), visibility: {
+      status: 'unconfirmed', guestCheck: 'absent', checkedAt: new Date(first).toISOString(), detail: '暂未找到',
+    } });
+    const check = vi.fn(async () => ({ status, checkedAt: new Date(Date.now()).toISOString(),
+      guestCheck: status === 'public' ? 'visible' as const : 'absent' as const, detail: '原楼核验' }));
+    x.adapter.checkVisibility = check;
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(first + 19000);
+    try {
+      await x.s.verifyRecent();
+      expect(check).not.toHaveBeenCalled();
+      clock.mockReturnValue(first + 60000);
+      await Promise.all([x.s.verifyRecent(), x.s.verifyRecent()]);
+      expect(x.store.getSend(r.id)?.visibility?.status).toBe(status);
+      clock.mockReturnValue(first + 299999);
+      await x.s.verifyRecent();
+      expect(check).toHaveBeenCalledTimes(1);
+      clock.mockReturnValue(first + 300000);
+      await x.s.verifyRecent();
+      await x.s.verifyRecent();
+      expect(check).toHaveBeenCalledTimes(2);
+      expect(check).toHaveBeenLastCalledWith(target, r.receiptId, undefined);
+      expect(x.sends()).toBe(1);
+    } finally { clock.mockRestore(); }
+  });
+
+it('does not turn a manual check of an old comment into a new early check', async () => {
+  const x = setup();
+  const r = await x.s.publish({ platform: 'bilibili', requestId: 'manual-check', text: '你好', target });
+  const old = Date.parse(r.createdAt) + 3600000;
+  x.store.updateSend(r.id, { visibility: {
+    status: 'unconfirmed', guestCheck: 'absent', checkedAt: new Date(old).toISOString(), detail: '手动核验',
+  } });
+  const check = vi.fn();
+  x.adapter.checkVisibility = check;
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(old + 60000);
+  try {
+    await x.s.verifyRecent();
+    expect(check).not.toHaveBeenCalled();
+    expect(x.sends()).toBe(1);
+  } finally { clock.mockRestore(); }
+});
+
+it('keeps the five-minute slot anchored to the receipt after an early manual check', async () => {
+  const x = setup();
+  const check = vi.fn(async () => ({
+    status: 'unconfirmed' as const, guestCheck: 'absent' as const,
+    checkedAt: new Date(Date.now()).toISOString(), detail: '暂未找到',
+  }));
+  x.adapter.checkVisibility = check;
+  const r = await x.s.publish({ platform: 'bilibili', requestId: 'manual-before-five', text: '你好', target });
+  const ack = Date.parse(r.acknowledgedAt!);
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(ack + 22000);
+  try {
+    await x.s.verify(r.id);
+    clock.mockReturnValue(ack + 300000);
+    await Promise.all([x.s.verifyRecent(), x.s.verifyRecent()]);
+    expect(x.store.getSend(r.id)).toMatchObject({
+      visibilityFollowupAt: new Date(ack + 300000).toISOString(), visibilityFollowupResult: 'absent',
+    });
+    expect(check).toHaveBeenCalledTimes(3);
+    expect(x.sends()).toBe(1);
+  } finally { clock.mockRestore(); }
 });
 
 it('rechecks recent accepted comments after moderation changes without resending', async () => {
@@ -543,6 +938,190 @@ it('rechecks recent accepted comments after moderation changes without resending
     expect(x.store.getSend(r.id)?.visibility?.status).toBe('self-only');
   } finally { clock.mockRestore(); }
   expect(x.sends()).toBe(1);
+});
+
+it.each(['public', 'self-only'] as const)('does not overwrite a newer %s check with an older verdict', async first => {
+  const x = setup();
+  x.adapter.checkVisibility = async () => ({ status: first, checkedAt: '2026-12-21T04:00:10Z', detail: '新' });
+  const r = await x.s.publish({ platform: 'bilibili', requestId: 'stale', text: '你好', target });
+  x.adapter.checkVisibility = async () => ({ status: first === 'public' ? 'self-only' : 'public',
+    checkedAt: '2026-12-21T04:00:00Z', detail: '旧' });
+  expect((await x.s.verify(r.id)).visibility?.status).toBe(first);
+  expect(x.store.getSend(r.id)?.visibility?.detail).toBe('新');
+  expect(x.sends()).toBe(1);
+});
+
+it.each(['public', 'self-only'] as const)('checks an early %s verdict once and keeps the exact receipt', async first => {
+  const x = setup();
+  const later = first === 'public' ? 'self-only' : 'public';
+  const check = vi.fn(async () => ({
+    status: first, checkedAt: new Date().toISOString(), detail: '第一次核验',
+  }));
+  x.adapter.checkVisibility = check;
+  const r = await x.s.publish({platform:'bilibili', requestId:'early', text:'你好', target});
+  check.mockResolvedValue({status:later, checkedAt:new Date().toISOString(), detail:'已复核'});
+  const clock = vi.spyOn(Date,'now').mockReturnValue(Date.parse(r.createdAt) + 6 * 60000);
+  try {
+    await x.s.verifyRecent();
+    await x.s.verifyRecent();
+    expect(x.store.getSend(r.id)?.visibility?.status).toBe(later);
+    expect(check).toHaveBeenCalledTimes(2);
+    expect(check).toHaveBeenLastCalledWith(target, r.receiptId, undefined);
+    expect(x.sends()).toBe(1);
+  } finally { clock.mockRestore(); }
+});
+
+it.each(['cancelled', 'failed', 'unconfirmed', 'public'] as const)(
+  'checks new replies once at thirty minutes even after a public verdict (%s)', async mode => {
+    const x = setup();
+    const check = vi.fn(async () => ({
+      status: mode === 'unconfirmed' ? 'unconfirmed' as const : 'public' as const,
+      checkedAt: new Date(Date.now()).toISOString(), detail: '核验',
+    }));
+    x.adapter.checkVisibility = check;
+    const r = await x.s.publish({platform:'bilibili', requestId:'late-check', text:'你好', target});
+    const clock = vi.spyOn(Date,'now');
+    const controller = new AbortController();
+    try {
+      clock.mockReturnValue(Date.parse(r.createdAt) + 6 * 60000);
+      if (mode === 'failed') check.mockRejectedValueOnce(Error('读取失败'));
+      if (mode === 'cancelled') check.mockImplementationOnce(async () => {
+        controller.abort();
+        throw Error('取消');
+      });
+      await x.s.verifyRecent(controller.signal);
+      clock.mockReturnValue(Date.parse(r.createdAt) + 31 * 60000);
+      await x.s.verifyRecent();
+      clock.mockReturnValue(Date.parse(r.createdAt) + 61 * 60000);
+      await x.s.verifyRecent();
+      expect(check).toHaveBeenCalledTimes(3);
+      expect(x.sends()).toBe(1);
+    } finally { clock.mockRestore(); }
+  });
+
+it('keeps a missed five-minute check empty after a long shutdown and only takes one late sample', async () => {
+  const x = setup();
+  const check = vi.fn(async (): Promise<import('../src/platform.ts').VisibilityReport> => ({
+    status: 'public', guestCheck: 'visible',
+    checkedAt: new Date(Date.now()).toISOString(), detail: '访客可见',
+  }));
+  x.adapter.checkVisibility = check;
+  const r = await x.s.publish({platform:'bilibili', requestId:'resume-late', text:'你好', target});
+  expect(r.visibilityImmediateResult).toBe('visible');
+  const ack = Date.parse(r.acknowledgedAt!);
+  const clock = vi.spyOn(Date,'now').mockReturnValue(ack + 104 * 60000);
+  try {
+    const store = new SocialStore(x.dir);
+    const restarted = new SocialService(x.cfg, store, new Map([['bilibili', x.adapter]]));
+    await restarted.connect('bilibili');
+    check.mockResolvedValueOnce({ status: 'self-only', guestCheck: 'absent',
+      checkedAt: new Date(Date.now()).toISOString(), detail: '访客未见' });
+    await Promise.all([restarted.verifyRecent(), restarted.verifyRecent()]);
+    clock.mockReturnValue(ack + 111 * 60000);
+    await restarted.verifyRecent();
+    const saved = store.getSend(r.id)!;
+    expect(saved.visibilityFollowupAt).toBeUndefined();
+    expect(saved.visibilityFollowupResult).toBeUndefined();
+    expect(saved).toMatchObject({visibilityImmediateResult:'visible', visibilityLateResult:'absent',
+      visibilityLateCheckAt:new Date(ack + 104 * 60000).toISOString(), visibility:{status:'self-only'}});
+    await restarted.verify(r.id);
+    expect(store.getSend(r.id)).toMatchObject({visibilityImmediateResult:'visible', visibilityLateResult:'absent',
+      visibility:{status:'public'}});
+    expect(check).toHaveBeenCalledTimes(3);
+    expect(x.sends()).toBe(1);
+  } finally { clock.mockRestore(); }
+});
+
+it('retains two independent guest checks across restart, timed from the actual receipt', async () => {
+  const x = setup();
+  const check = vi.fn(async (): Promise<import('../src/platform.ts').VisibilityReport> => ({
+    status: 'public', guestCheck: 'visible', checkedAt: new Date(Date.now()).toISOString(), detail:'访客可见',
+  }));
+  x.adapter.checkVisibility = check;
+  const r = await x.s.publish({platform:'bilibili',requestId:'restart-check',text:'你好',target});
+  const ack = Date.parse(r.createdAt) + 65000;
+  x.store.updateSend(r.id, { acknowledgedAt: new Date(ack).toISOString() });
+  const clock = vi.spyOn(Date,'now').mockReturnValue(ack + 299999);
+  try {
+    await x.s.verifyRecent();
+    expect(check).toHaveBeenCalledTimes(1);
+    clock.mockReturnValue(ack + 300000);
+    await x.s.verifyRecent();
+    const store = new SocialStore(x.dir);
+    const restarted = new SocialService(x.cfg, store, new Map([['bilibili',x.adapter]]));
+    await restarted.connect('bilibili');
+    clock.mockReturnValue(ack + 30*60000);
+    check.mockResolvedValueOnce({status:'self-only',guestCheck:'absent',platformState:17,
+      checkedAt:new Date(Date.now()).toISOString(),detail:'访客未见'});
+    await Promise.all([restarted.verifyRecent(),restarted.verifyRecent()]);
+    expect(new SocialStore(x.dir).getSend(r.id)).toMatchObject({
+      visibilityFollowupResult:'visible', visibilityLateResult:'absent', visibility:{status:'self-only'},
+    });
+    expect(check).toHaveBeenCalledTimes(3);
+    expect(x.sends()).toBe(1);
+  } finally {clock.mockRestore();}
+});
+
+it('records a complete guest miss even when the sender can no longer confirm an earlier self-only result', async () => {
+  const x = setup();
+  x.adapter.checkVisibility = async () => ({
+    status: 'self-only', guestCheck: 'absent', platformState: 17,
+    checkedAt: new Date().toISOString(), detail: '仅自己可见',
+  });
+  const r = await x.s.publish({ platform: 'bilibili', requestId: 'disappeared', text: '你好', target });
+  const ack = Date.parse(r.acknowledgedAt!);
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(ack + 300000);
+  try {
+    x.adapter.checkVisibility = async () => ({
+      status: 'unconfirmed', guestCheck: 'absent', checkedAt: new Date(Date.now()).toISOString(),
+      detail: '双方都没找到',
+    });
+    await x.s.verifyRecent();
+    clock.mockReturnValue(ack + 1800000);
+    await x.s.verifyRecent();
+    const saved = new SocialStore(x.dir).getSend(r.id)!;
+    expect(saved.visibility).toEqual(r.visibility);
+    expect(saved.visibilityInconclusiveAt).toBeTruthy();
+    expect(saved.visibilityFollowupResult).toBe('absent');
+    expect(saved.visibilityLateResult).toBe('absent');
+    expect(x.sends()).toBe(1);
+  } finally { clock.mockRestore(); }
+});
+
+it('checks a hidden receipt once more, distinguishes missing evidence and never reposts', async () => {
+  const x = setup();
+  const check = vi.fn(async () => ({
+    status: 'self-only' as const, checkedAt: new Date().toISOString(), detail:'17',
+  }));
+  x.adapter.checkVisibility = check;
+  const r = await x.s.publish({platform:'bilibili', requestId:'delayed', text:'你好', target});
+  const clock = vi.spyOn(Date,'now');
+  const at = (min:number) => clock.mockReturnValue(Date.parse(r.createdAt)+min*60000);
+  try {
+    at(6);
+    await x.s.verifyRecent();
+    at(29);
+    await x.s.verifyRecent();
+    expect(check).toHaveBeenCalledTimes(2);
+    at(31);
+    check.mockRejectedValueOnce(Error('暂时读不到'));
+    await x.s.verifyRecent();
+    at(70);
+    await x.s.verifyRecent();
+    expect(check).toHaveBeenCalledTimes(3);
+    expect(check).toHaveBeenLastCalledWith(target, r.receiptId, undefined);
+    expect(x.store.getSend(r.id)?.visibility?.status).toBe('self-only');
+    expect(x.store.getSend(r.id)?.visibilityInconclusiveAt).toBeTruthy();
+    expect(describeDelivery(x.store.getSend(r.id)!)).toMatchObject({
+      state: 'accepted', summary: expect.stringContaining('保留上次结果'),
+    });
+    x.adapter.checkVisibility = async () => ({status:'public', checkedAt:new Date().toISOString(), detail:'访客可见'});
+    const confirmed = await x.s.verify(r.id);
+    expect(confirmed.visibility?.status).toBe('public');
+    expect(confirmed.visibilityInconclusiveAt).toBeUndefined();
+    expect(describeDelivery(confirmed).state).toBe('public');
+    expect(x.sends()).toBe(1);
+  } finally { clock.mockRestore(); }
 });
 
 it('counts unsolicited thread replies and top-level comments together inside a roaming budget', async () => {

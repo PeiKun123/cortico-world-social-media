@@ -86,6 +86,145 @@ it('shows the reason for an unsent Tieba reply without opening its receipt', asy
   } finally { controller.abort(); root.remove(); }
 });
 
+it('shows past Bilibili drafts and visibility warnings without disabling new replies', async () => {
+  const root = document.createElement('div'), controller = new AbortController();
+  document.body.append(root);
+  const previous = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
+  const writeText = vi.fn(async (_text: string) => {});
+  Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } });
+  const text = '第一行\n' + '完整草稿'.repeat(90) + '<img src=x>';
+  const state = {
+    pending: 0, unknown: 0, inbox: [], outbox: [],
+    platforms: ['bilibili', 'douyin'].map(id => ({ id, enabled: true, posting: true })),
+    activity: {
+      streak: 4, pauseUntil: Date.now() + 90_000,
+      biliDrafts: Array.from({ length: 21 }, (_, i) => ({
+        id: String(i), createdAt: new Date().toISOString(), title: '作品' + i, original: '<script>原评论</script>',
+        text, target: { type: 1, oid: '11', root: '22', parent: '33' },
+      })),
+    },
+  };
+  const invoke = vi.fn(async (_method: string) => state);
+  mount({ root, signal: controller.signal, interval: () => ({ dispose() {} }), invoke } as unknown as WebUiPanelContext);
+  try {
+    await vi.waitFor(() => expect(root.querySelector('.sm-route-help')?.textContent).toContain('新评论仍按原设置处理'));
+    const drafts = root.querySelector<HTMLDetailsElement>('.sm-bili-drafts')!;
+    const bili = root.querySelector<HTMLButtonElement>('.sm-routes button[data-platform=bilibili]')!;
+    expect(bili.textContent).not.toContain('暂缓发评');
+    expect(bili.textContent).toContain('允许发言');
+    expect(drafts.hidden).toBe(false);
+    drafts.open = true;
+    expect(drafts.querySelectorAll('article')).toHaveLength(20);
+    expect(drafts.querySelector('script,img')).toBeNull();
+    expect(drafts.querySelector('blockquote')?.textContent).toBe('<script>原评论</script>');
+    expect(drafts.querySelector('.sm-body')?.textContent).toBe(text);
+    expect(drafts.querySelector('a')?.href).toBe('https://www.bilibili.com/video/av11/?comment_root_id=22&comment_secondary_id=33#reply33');
+    expect(root.querySelector('.sm-rates')?.textContent).toContain('暂无发送');
+    expect(root.querySelectorAll('.sm-video')).toHaveLength(0);
+    const copy = drafts.querySelector('button')!;
+    copy.click();
+    await vi.waitFor(() => expect(drafts.textContent).toContain('草稿已复制'));
+    expect(writeText).toHaveBeenCalledWith(text);
+    writeText.mockRejectedValueOnce(new Error('denied'));
+    copy.click();
+    await vi.waitFor(() => expect(drafts.textContent).toContain('手动复制'));
+    root.querySelector<HTMLButtonElement>('.sm-routes button[data-platform=douyin]')!.click();
+    expect(drafts.hidden).toBe(true);
+    expect(root.querySelector('.sm-route-help')?.textContent).not.toContain('草稿');
+    state.activity.pauseUntil = 0;
+    bili.click();
+    expect(drafts.hidden).toBe(false);
+    expect(drafts.open).toBe(true);
+    expect(bili.textContent).toContain('允许发言');
+    expect(invoke.mock.calls.map(c => c[0])).toEqual(['status']);
+  } finally {
+    if (previous) Object.defineProperty(navigator, 'clipboard', previous);
+    else delete (navigator as any).clipboard;
+    controller.abort();
+    root.remove();
+  }
+});
+
+it('shows Bilibili platform notices and independent guest evidence, rechecking only the original receipt', async () => {
+  const root = document.createElement('div'), controller = new AbortController();
+  document.body.append(root);
+  const record = {
+    id: 'sent1', platform: 'bilibili', status: 'sent', receiptId: '123', text: '一条回复',
+    createdAt: new Date().toISOString(), target: { type: 1, oid: '1', root: '22', parent: '33' },
+    platformNotice: '<svg>审核中</svg>',
+    acknowledgedAt: new Date().toISOString(), visibilityFollowupResult:'visible', visibilityLateResult:'absent',
+    visibility: { status: 'self-only', guestCheck: 'absent', checkedAt: new Date().toISOString(), detail: '平台状态 17' },
+  };
+  const invoke = vi.fn(async (method: string, _args?: unknown[]) => {
+    if (method === 'verify') {
+      record.visibility = { ...record.visibility, status: 'public', guestCheck: 'visible', detail: '访客查到' };
+      return record;
+    }
+    return { platforms: [], inbox: [], outbox: [record], pending: 0, unknown: 0 };
+  });
+  mount({ root, signal: controller.signal, interval: () => ({ dispose() {} }), invoke } as unknown as WebUiPanelContext);
+  try {
+    await vi.waitFor(() => expect(root.querySelector('.sm-video')).not.toBeNull());
+    await expandWorks(root);
+    expect(root.querySelector('.sm-platform-notice')?.textContent).toContain(record.platformNotice);
+    expect(root.querySelector('.sm-platform-notice svg')).toBeNull();
+    expect(root.querySelector('.sm-receipt-check')?.textContent).toContain('回执 123 · 访客列表未找到该编号');
+    expect(root.textContent).toContain('5 分钟后 · 访客可见　30 分钟后 · 访客未见');
+    const row = root.querySelector<HTMLDetailsElement>('.sm-receipt')!;
+    row.open = true;
+    const buttons = root.querySelectorAll<HTMLButtonElement>('.sm-event button');
+    expect(buttons).toHaveLength(1);
+    expect(buttons[0].textContent).toBe('复查公开状态');
+    buttons[0].click();
+    await vi.waitFor(() => expect(root.querySelector('.sm-receipt-check')?.textContent).toContain('访客列表已查到该编号'));
+    expect(invoke.mock.calls[1]).toEqual(['verify', ['sent1']]);
+    expect(invoke.mock.calls.map(c => c[0])).toEqual(['status', 'verify', 'status']);
+  } finally { controller.abort(); root.remove(); }
+});
+
+it('separates video replies, top-level receipts and late guest reads only in the Bilibili breakdown', async () => {
+  const root = document.createElement('div'), controller = new AbortController();
+  document.body.append(root);
+  const now = Date.now();
+  const outbox = [
+    ['bilibili', '0', 1, 'self-only', undefined],
+    ['bilibili', '12', 1, 'unconfirmed', 'absent'],
+    ['bilibili', '13', 1, 'public', 'visible'],
+    ['bilibili', '14', 1, 'self-only', 'inconclusive'],
+    ['bilibili', '15', 17, 'self-only', 'absent'],
+    ['douyin', '16', 1, 'self-only', 'absent'],
+    ['bilibili', '17', 1, 'self-only', 'absent'],
+  ].map(([platform, parent, type, status, late], i) => ({
+    id: String(i), platform, receiptId: String(100 + i), status: 'sent', text: '发言' + i,
+    target: { type, oid: String(1000 + i), root: parent, parent },
+    visibility: {status, checkedAt: new Date(now).toISOString(), detail: ''}, visibilityLateResult: late,
+    createdAt: new Date(now - (i === 6 ? 2 : 0.1) * 86400000).toISOString(),
+  }));
+  const invoke = vi.fn(async () => ({platforms:[{id:'bilibili',enabled:true},{id:'douyin',enabled:true}],
+    inbox: [], outbox, pending: 0, unknown: 0}));
+  mount({ root, signal: controller.signal, interval: () => ({dispose() {}}), invoke } as unknown as WebUiPanelContext);
+  try {
+    await vi.waitFor(() => expect(root.querySelector('.sm-routes [data-platform=bilibili]')).not.toBeNull());
+    const [day, week] = root.querySelectorAll<HTMLElement>('.sm-video-rates');
+    expect(day.hidden).toBe(true);
+    root.querySelector<HTMLButtonElement>('.sm-routes [data-platform=bilibili]')!.click();
+    expect(day.hidden).toBe(false);
+    const cells = (node: HTMLElement) => Array.from(node.querySelectorAll('tr'),
+      row => Array.from(row.cells, cell => cell.textContent));
+    expect(cells(day)).toEqual([
+      ['视频评论', '回执', '访客可见', '仅自己可见', '待核实'],
+      ['主楼', '1', '0', '1', '0'],
+      ['楼中楼', '3', '1', '1', '1'],
+    ]);
+    expect(day.textContent).toContain('满 30 分钟后复查 · 访客可见 1 · 访客未见 1 · 未核实 1');
+    expect(cells(week)[2]).toEqual(['楼中楼', '4', '1', '2', '1']);
+    root.querySelector<HTMLButtonElement>('.sm-routes [data-platform=douyin]')!.click();
+    expect(day.hidden).toBe(true);
+    expect(week.textContent).toBe('');
+    expect(invoke).toHaveBeenCalledTimes(1);
+  } finally { controller.abort(); root.remove(); }
+});
+
 it('keeps self-only receipts without routine recheck controls', async () => {
   const root = document.createElement('div');
   document.body.append(root);
@@ -447,6 +586,113 @@ it('shows pinned owner and literal recent-work titles while preserving the focus
   }
 });
 
+it('promotes the existing Bilibili login controls only in official window mode and checks the bound account', async () => {
+  const root = document.createElement('div'), controller = new AbortController();
+  document.body.append(root);
+  const intervals: Array<() => void> = [];
+  const browser = { available: true, running: false, loginOpen: false, officialWindow: true, ordinaryEdgeAvailable: true, ordinaryLogin: false };
+  const calls: [string, unknown[]][] = [];
+  mountSettings({
+    root, signal: controller.signal,
+    interval: (fn: () => void) => { intervals.push(fn); return { dispose() {} }; },
+    invoke: async (method: string, args: unknown[] = []) => {
+      if (method === 'status') return {
+        platforms: [{ id: 'bilibili', enabled: true, account: { id: '42', name: '测试账号' } }],
+        publishing: { transport: 'browser', browser }, inbox: [], outbox: [], pending: 0, unknown: 0,
+      };
+      if (method === 'bilibiliLogin') browser.loginOpen = true;
+      if (method === 'bilibiliClose' || method === 'bilibiliFinishLogin') browser.loginOpen = false;
+      calls.push([method, args]);
+      return { detail: '已核对' };
+    },
+  } as unknown as WebUiPanelContext);
+  const button = (name: string) => [...root.querySelectorAll('button')].find(b => b.textContent === name)!;
+  try {
+    await vi.waitFor(() => expect(button('打开B站网页登录').closest('details')).toBeNull());
+    const open = button('打开B站网页登录');
+    const credentials = root.querySelector('textarea[aria-label="B站登录 Cookie"]')!.closest('details')!;
+    expect(button('扫码登录').hidden).toBe(true);
+    expect(credentials.hidden).toBe(true);
+    expect(open.closest('.sm-login-desk')?.textContent).toContain('测试账号');
+    expect(open.closest('.sm-login-desk')?.textContent).toContain('空闲时可直接关闭');
+    const finish = button('完成B站网页登录');
+    const close = button('关闭B站登录窗口');
+    expect(finish.hidden).toBe(true);
+    expect(close.hidden).toBe(true);
+    for (const b of [open, finish, open, close]) {
+      expect(b.hidden).toBe(false);
+      b.click();
+      await vi.waitFor(() => expect(b.disabled).toBe(false));
+      expect(finish.hidden).toBe(!browser.loginOpen);
+      expect(close.hidden).toBe(!browser.loginOpen);
+      expect(open.textContent).toBe(browser.loginOpen ? '切回登录窗口' : '打开B站网页登录');
+    }
+    expect(calls).toEqual([['bilibiliLogin', []], ['bilibiliFinishLogin', ['42']], ['bilibiliLogin', []], ['bilibiliClose', []]]);
+    expect(open.closest('.sm-login-desk')?.textContent).toContain('普通 Edge 独立窗口');
+    const native = button('备用 Edge 登录');
+    expect(native.hidden).toBe(false);
+    browser.ordinaryLogin = true;
+    native.click();
+    await vi.waitFor(() => expect(button('取消登录核对')).toBeTruthy());
+    expect(calls.at(-1)).toEqual(['bilibiliOrdinaryEdge', []]);
+    expect(open.hidden).toBe(true);
+    expect(open.closest('.sm-login-desk')?.textContent).toContain('关闭该独立窗口');
+    browser.ordinaryLogin = false;
+    browser.officialWindow = false;
+    intervals.at(-1)!();
+    await vi.waitFor(() => expect(button('扫码登录').hidden).toBe(false));
+    expect(credentials.hidden).toBe(false);
+    expect(native.hidden).toBe(true);
+    expect(button('打开B站网页登录')).toBe(open);
+    expect(open.closest('details')).not.toBeNull();
+    open.click();
+    await vi.waitFor(() => expect(finish.hidden).toBe(false));
+    button('完成B站网页登录').click();
+    expect(calls.at(-1)).toEqual(['bilibiliFinishLogin', []]);
+  } finally { controller.abort(); root.remove(); }
+});
+
+it('retires superseded Bilibili QR codes and ignores a late QR response after changing login mode', async () => {
+  const root = document.createElement('div'), controller = new AbortController();
+  document.body.append(root);
+  const intervals = new Map<number, () => void>();
+  const config = structuredClone(SOCIALMEDIA_DEFAULTS);
+  let requested = 0, polls = 0;
+  let resolveLogin!: (value: { image: string }) => void;
+  const late = new Promise<{ image: string }>(resolve => { resolveLogin = resolve; });
+  const qr = { image: 'data:image/png;base64,AA==' };
+  mountSettings({
+    root, signal: controller.signal,
+    interval: (fn: () => void, ms: number) => { intervals.set(ms, fn); return { dispose() {} }; },
+    invoke: async (method: string) => {
+      if (method === 'login') return ++requested === 1 ? qr : late;
+      if (method === 'loginPoll') { polls++; return { status: 'superseded' }; }
+      return { config, platforms: [], inbox: [], outbox: [], pending: 0, unknown: 0 };
+    },
+  } as unknown as WebUiPanelContext);
+  try {
+    const login = [...root.querySelectorAll('button')].find(b => b.textContent === '扫码登录')!;
+    const box = root.querySelector<HTMLElement>('.sm-login')!;
+    await vi.waitFor(() => expect(login.hidden).toBe(false));
+    login.click();
+    await vi.waitFor(() => expect(box.hidden).toBe(false));
+    intervals.get(3000)!();
+    await vi.waitFor(() => expect(box.hidden).toBe(true));
+    intervals.get(3000)!();
+    expect(polls).toBe(1);
+    login.click();
+    config.browser.officialWindow = true;
+    intervals.get(10000)!();
+    await vi.waitFor(() => expect(login.hidden).toBe(true));
+    resolveLogin(qr);
+    await vi.waitFor(() => expect(login.disabled).toBe(false));
+    expect(box.hidden).toBe(true);
+    expect(box.querySelector('img')!.hasAttribute('src')).toBe(false);
+    intervals.get(3000)!();
+    expect(polls).toBe(1);
+  } finally { controller.abort(); root.remove(); }
+});
+
 it('shows per-button progress and durable login, browser and sync results near the controls', async () => {
   const root = document.createElement('div');
   document.body.append(root);
@@ -601,7 +847,12 @@ it('shows separate Douyin controls and preserves feedback after a read-only chec
   expect(calls).toContain('douyinCheck');
   expect(root.textContent).toContain('5条评论');
   expect(root.textContent).toContain('完整字幕和全站回复通知未接入');
-  expect(root.textContent).toContain('可在「连接选项」开启评论 @ 接收');
+  const intake = root.querySelector('.sm-intake-settings')!;
+  expect(intake.querySelector('summary')?.textContent).toContain('评论 @ 与私信分享');
+  expect(intake.textContent).toContain('只在本次运行有效');
+  expect(intake.querySelectorAll('input[type=checkbox]')).toHaveLength(2);
+  expect(root.querySelector('.sm-owner-chat-settings summary')?.textContent).toContain('未开启');
+  expect(root.querySelector('.sm-owner-chat-settings')?.textContent).toContain('重启后关闭');
   expect(root.textContent).not.toContain('全站收到的 @、别人回复 Bot');
   controller.abort();
   root.remove();
@@ -1661,6 +1912,12 @@ it('separates uncertain delivery from uncertain visibility, filters platforms an
     } as unknown as WebUiPanelContext);
     await new Promise((r) => setTimeout(r, 0));
     expect(root.textContent).toContain('处理人工验证');
+    const daily = root.querySelector('.sm-rate-window')!;
+    expect(daily.textContent).toContain('近 24 小时 · 全部平台');
+    expect(daily.textContent).toContain('受理率 60%');
+    expect(daily.textContent).toContain('公开率 50%');
+    expect(daily.textContent).toContain('已核验 2 · 访客可见 1 · 仅自己可见 1');
+    expect(daily.textContent).toContain('公开待核验 1');
     for (const kind of ['unknown', 'verify', 'failed', 'private', 'public']) {
       const b = root.querySelector<HTMLButtonElement>('.sm-counters [data-kind=' + kind + ']')!;
       expect(b.querySelector('strong')!.textContent).toBe('1');
@@ -1676,12 +1933,54 @@ it('separates uncertain delivery from uncertain visibility, filters platforms an
     range.value = '7';
     range.dispatchEvent(new Event('change'));
     expect(root.querySelectorAll('.sm-video')).toHaveLength(1);
+    await vi.waitFor(() => expect(root.textContent).toContain('按需加载成功'));
+    expect(invoke.mock.calls.filter(([method]) => method === 'preparation')).toHaveLength(1);
     root.querySelector<HTMLButtonElement>('.sm-routes button')!.click();
     expect(root.querySelectorAll('.sm-video')).toHaveLength(0);
+    expect(daily.textContent).toContain('近 24 小时 · 抖音');
+    expect(daily.textContent).toContain('受理率 0%');
+    expect(daily.querySelectorAll('strong:not([hidden])')).toHaveLength(1);
   } finally {
     controller.abort();
     root.remove();
   }
+});
+
+it('evicts failed preparation reads and refreshes the same id when the record changes', async () => {
+  const root = document.body.appendChild(document.createElement('div'));
+  const controller = new AbortController();
+  const record = {
+    id: 'receipt', platform: 'bilibili', status: 'sent', receiptId: '112',
+    text: '我的回复', createdAt: new Date().toISOString(), deferredPreparation: true,
+    target: {type: 1, oid: '11', root: '0', parent: '0'},
+  };
+  let reads = 0, revision = '1', poll = () => {};
+  const invoke = async (method: string) => {
+    if (method === 'status') return {
+      recordsRevision: revision, platforms: [], inbox: [], outbox: [{...record}], pending: 0, unknown: 0,
+    };
+    if (method !== 'preparation') throw new Error('Unexpected ' + method);
+    if (++reads === 1) throw new Error('temporary failure');
+    return {purpose: '整理说明 ' + revision, advice: []};
+  };
+  try {
+    mount({root, signal: controller.signal, invoke, interval: (fn: () => void, ms: number) => {
+      if (ms === 10000) poll = fn;
+      return {dispose() {}};
+    }} as unknown as WebUiPanelContext);
+    await vi.waitFor(() => expect(root.querySelector('.sm-video')).not.toBeNull());
+    await expandWorks(root);
+    const receipt = root.querySelector<HTMLDetailsElement>('.sm-receipt')!;
+    receipt.open = true;
+    await vi.waitFor(() => expect(receipt.textContent).toContain('读取失败'));
+    receipt.open = false;
+    receipt.open = true;
+    await vi.waitFor(() => expect(receipt.textContent).toContain('整理说明 1'));
+    revision = '2';
+    poll();
+    await vi.waitFor(() => expect(root.textContent).toContain('整理说明 2'));
+    expect(reads).toBe(3);
+  } finally { controller.abort(); root.remove(); }
 });
 
 it('saves public voice preferences independently and keeps edits across status refreshes', async () => {
